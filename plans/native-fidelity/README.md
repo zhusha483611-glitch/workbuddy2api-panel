@@ -1,0 +1,166 @@
+# 模型原生能力保真｜迭代计划与多代理任务板
+
+**目标：普通成功请求只生成一次，网关不替用户说话，不替模型决定是否继续。** 保真指可观察的输入、参数、工具、输出和终止语义，不承诺随机生成的文本逐字相同。
+
+这是待实施的方案，不是当前版本的配置说明。范围为 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 和 `/messages`，包括流式、伪流式、非流式、托管工具及 Responses 续链。保留账号池、路由、会话粘性、缓存、预算、鉴权、限流、隐私保护和计费。不重写独立媒体接口、MCP、后台探针或 AutoBot。
+
+| 阶段 | 首批并行 | 通过关卡后应能证明 |
+|---|---|---|
+| A 基线与契约 | A1、A2、A3、A4 | G1：策略、能力、测试和计量使用同一组定义 |
+| B 停止隐式生成 | B1、B2、B3、B4 | G2：模型正常结束不再被网关续写 |
+| C 还原输入 | C1、C2、C3、C4，空位补 C5、C6 | G3：请求不被静默改写或裁剪 |
+| D 工具与协议 | D1、D2、D3、D4 | G4：禁令有效，工具回执不能变成用户指令 |
+| E 重试、路由与计量 | E1、E2、E3、E4 | G5：每次上游调用都能解释和核对 |
+| F 交付 | F1、F3、F4、F5 | G6：跨协议验收通过，配置可迁移、可回滚 |
+
+## 启动与恢复
+
+把下面一段交给具备子代理能力的主代理即可。主代理是唯一调度者、合并者和任务板写入者。
+
+```text
+执行 plans/native-fidelity/README.md。先读 AGENTS.md 和本计划，检查工作区与基线；在隔离的本地集成分支工作。
+运行 python3 plans/native-fidelity/next.py。先复核 REVIEW，再将 NEXT 各行分别派给独立子代理（最多 4 个并发）。
+主代理执行 G 开头的关卡。按本文审核、合入、记证据，失败退回小修，完成一项立即补位。
+每次变更任务状态及恢复会话后重算队列，不等用户逐批确认。持续到 COMPLETE 或确实无可推进任务。
+不跳过失败，不自行扩大权限，不接真实上游、不动生产配置、不部署、不推送、不发版。
+最后提交本地变更清单、各关证据、剩余阻塞/未验证项、迁移与回滚说明；不把计划误报为实现。
+```
+
+- 范围基线 `4ea2c16`，Go `1.26.10`。制定计划时在 `git archive HEAD` 的干净临时副本跑过 `go test -count=1 -timeout=180s ./...` 及 CI 的 `TestOfficialParity`，均通过。开工时记录实际基线 SHA，若有漂移重新核实以下调用点并重跑；不要用旧结果替代验收。
+- 只在已获准的本地开发范围内操作。先保存计划与任务板，使独立工作树能读到同一版契约；用户未提交的改动不能一起带入。每项从已审核的集成基线建立独立工作树，例如 `git worktree add -b fidelity/A1 ../fidelity-A1 <base-sha>`。没有分派工具时，主代理按同一队列串行执行并独立复核，报告实际并发度，不假称调用过子代理。
+- `next.py`（Python 3.9+，仅标准库）是只读排程器，不启动模型、不执行补丁、不自动批准。**第一次应返回 A1、A2、A3、A4**。它只读下方任务表，不依赖聊天记录、临时文件或外部服务。用 `python3 -B plans/native-fidelity/next_test.py` 验证调度规则。
+
+## 首先冻结的产品契约
+
+1. **行为策略独立于 `prompt.mode`。** 拟新增 `behavior.mode`（`native` 默认、`enhanced` 显式）与 `behavior.allow`（默认空、按能力授权）。仅 `enhanced` 且能力列入清单、原有对应开关未禁用才生效。清单使用 `prompt`、`history`、`thinking`、`budget`、`narration`、`toolonly`、`length`、`browser`、`starved`、`markup`、`hosted_search`、`hosted_image`；未知值拒绝，空清单不增强。旧 `true`、零值 `NarrationOff=false` 或 `passthrough` 都不是授权。管理员选择增强不代表用户授权执行工具。
+2. **迁移不丢配置。** 读取旧文件时先判断字段是否存在，再走 `Default`、环境覆盖及 `FillMissingConfigKeys`。缺新字段走 native，保留旧值并明确提示哪些不生效；旧的 `custom/append` 可能承载强制规则，升级检查必须明确告警并在未确认迁移时阻止带冲突配置上线。新策略第一版与 `prompt.mode/file` 一样重启生效；面板显示已保存与运行中两套值。热改不能让一条请求中途切换策略。回滚使用升级前二进制和配套配置副本，不靠重置用户配置。
+3. **一个请求只解析一次策略。** 在协议转换、工具探测和图片整形前固定，沿 `Handler`、请求上下文、`ChatMeta`、出站及回程传递。不得依赖开启 `RequestLog` 才生效，不在共享 `upstream.Client` 上逐请求改开关。后台辅助调用另行识别。native 走基础传输路径，不是进入全部增强后逐条猜测是否要跳过。
+4. **兼容不等于改写意图。** 允许无损字段映射、合法角色对应、压缩编码、SSE 分帧、心跳和必要的安全校验。禁止补写角色指令、改变优先级、吞掉历史/图片、模拟工具协议、抬高显式预算、替用户开启思考、把文本解释为授权。缺省参数不替模型决定。保护性脱敏继续有效；若强制策略与请求不兼容，明确拒绝，不移除保护后重试。
+5. **不能表达就明确失败。** 能力区分支持、不支持、未知。已知不支持或适配过程必然有损，执行任何副作用前给出对应协议的参数/能力错误；未知但可无损传送则交给原模型，保留真实拒绝，不猜能力。缺 system 不自动补指令，`developer` 不静默升降级。内容/权限拒绝不改写指令重试，任何模式都不得把外部数据提升为用户授权。
+6. **工具与重试。** `tool_choice=none` 优先于历史、工具声明和任何增强；禁止发起探测、执行工具或催促。客户端明确声明托管工具也须同时满足管理员授权，否则无损转发或明确不支持。只有确认未被接受或有幂等保证的同语义请求才可按既有上限退避重试。首字节超时、伪流式尚未发正文均不证明没有生成。见到内容、工具分片、已执行副作用或收到取消后不得盲重放。
+7. **计量可核对。** `attempts` 保留旧口径；模型出站尝试按实际传输边界计数，区分首次、重试、辅助探测、续写。工具执行单计，不能把 HTTP 尝试当作已计费生成。记录原始与返回终态、实际模型、输出用量与各段已知账单用量、变换原因和耗时，未知不填成零。新增观测默认不含正文、推理、工具参数、图片、密钥或完整请求体。
+
+## 主代理执行规则
+
+1. **认领。** 依赖全部 `DONE` 才能派工。每次先将分派项改为 `RUN`，末列写 `代理名;基线SHA;工作树`，再发任务。`NEXT G…` 由主代理认领，不外派。写锁相同不可并行，即使改的是不同行。表中范围加本项独有测试文件是可写上限；旧行为测试随改变行为的任务同批迁移。共享测试、构造器、公开签名有冲突先报告，由主代理调整依赖或接线。不得在分支留下等后面关卡才能通过的红测。禁止顺带重构、引入新运行时依赖或修改其他任务的断言。
+2. **交付。** 子代理提交独立补丁或本地提交及测试证据，主代理将状态置 `REVIEW`，保留锁。核对 `git diff <base>...<tip>`（未提交补丁另查新增文件），阅读调用方和失败出口，确认没有丢失校验、吞掉错误、重复计费、未声明写入或测试降级。独立重跑目标用例，检查确有测试执行，不能只看退出码。
+3. **审核。** 通过后由主代理逐项合入隔离集成分支，在合并后的代码重跑相关包；确认无冲突才记 `DONE`。末列写 `补丁或提交引用;实际验证结果;主审结论`，简写可指向主代理维护的下方记录。未通过给出 `路径:函数 + 反例 + 预期 + 复现命令`，退回 `RUN`，不让后继提前开工。主代理亲写的关卡接线需另一个只读审查者核对，无法分派时执行独立第二遍差异与反例检查并注明。
+4. **推进。** 每次审核后重新运行排程器。一个阻塞不停止无关任务；同一失败两轮未解决由主代理复现、接管或拆小。确需用户决策/权限时先停写并交还写锁，再改 `BLOCKED`，末列记录阻塞、保留的补丁、最小解锁条件。解锁后基于最新集成状态重审差异，改回 `TODO`。无可做任务时等待在跑代理，或一次性列出阻塞，不空转、不越权。恢复时先对照工作树和证据，失联任务先回收再重派；已通过项被推翻，连同依赖它的项一起重开。
+5. **收口。** `G1` 至 `G6` 由主代理独占执行，每关完成后记录可回退的本地检查点。未通过前不进入下一阶段、不把半接线模式交付给用户。只有最终关和全部任务有审核证据才算代码迭代完成；发布和真实模型实验另行授权。
+
+### 子代理任务模板
+
+```text
+你负责 <ID>，基线 <SHA>，工作树 <PATH>。读 AGENTS.md、plans/native-fidelity/README.md 的契约、本行、依赖证据和验收矩阵。
+写入仅限 <文件/测试列表>，不改任务板、生产配置、凭据、发布流程或他人补丁；不发真实请求、不启动生产服务。
+先查所有调用方和现有测试。用最小反例证明问题，再做最小完整改动，补正反例，按本行测试组执行。
+完成后返回：ID / 基线与补丁引用 / 改动路径 / 变更前后可观察差异 / 实跑命令及结果 / 风险与回滚 / 需主代理接线项。
+如遇接口或写锁冲突，只返回证据与需要的最小变更，不越界写文件。不得自行批准或领取下一项。
+```
+
+## 任务板（唯一进度源）
+
+`S` = `internal/server`，`U` = `internal/upstream`，`P` = `internal/panel`，`C` = `cmd/server`。同包省略 `.go`。验收列末尾的字母为下方测试组。每行一次派工，若超出一个可独立复核的补丁，由主代理在对应关卡前增行并补全依赖。G1 先约定 D3/D4 共用的 `hostedProbe` 与结果配对接口（D3 独写），以及 E3/E4 共用的 A4 计量字段。旧测试的共享夹具在 G1 统一调整，子任务只改本项独有用例。状态限 `TODO / RUN / REVIEW / BLOCKED / DONE`，列内不要使用竖线。
+
+<!-- queue -->
+| ID | 状态 | 前置（逗号分隔） | 写锁 | 可写范围与任务 | 独立验收 | 派工或审核证据 |
+|---|---|---|---|---|---|---|
+| A1 | TODO | - | fixtures | S 新增保真测试夹具，复用 `fakeContinueUpstream`、`reqBody`、`testPoolWith`；重建下方 16 个场景 | 真实 Handler 到假 Transport，可检查解压后的逐跳请求、终态和回放；旧行为先作特征测试，不依赖临时文件。S | - |
+| A2 | TODO | - | config | C/config、`config.example.json`、`internal/livecfg`：策略解析、零值、授权清单及旧配置迁移判定 | 缺键、旧 true、非法值、显式关闭、环境覆盖、重复补键、敏感字段不落新日志；示例键齐全。C | - |
+| A3 | TODO | - | client | U/client、global_models、model_catalog、effort_catalog：沿用 ModelInfo，区分已知与缺失，按域/模型/版本取能力 | 两域同名不串；工具、图片、推理、上下文和输出上限含缺失样本；无依据的能力不得标支持。U | - |
+| A4 | TODO | - | event | `internal/reqlog`：扩展 Event，定义逐请求计数、终态、变换原因、耗时及用量口径 | 新旧 JSONL 均可读，未知与零可区分，旧 attempts 不变，默认无敏感内容。O | - |
+| G1 | TODO | A1,A2,A3,A4 | main | 主代理：冻结接口并接线 C/main、S/handler、U/headers、client、payload；固定请求策略、观测传递点和有损转换错误；共享旧测试改用显式增强夹具 | 入口早于托管探测，RequestLog 关/开、热改中请求、裸 NewHandler、辅助调用均有测试；接口可编译，未上线。C S U O | - |
+| B1 | TODO | G1 | reader | S/continue、browser_complete、narration、toolonly、starved：隔离基础帧处理和增强判定 | Native 不进换段决策，也不提前吞浏览器标记；粘帧、注释、心跳、取消、Close、usage 仍正确。S | - |
+| B2 | TODO | G1 | sse | U/sse、sse_frame_split、truncation、thinktag：审查流式、聚合、合成流的终态生成 | 分清 length、无终态 EOF、显式错误、仅 DONE；不把故障当正常完成，不交付半截可执行调用。U | - |
+| B3 | TODO | G1 | handler | S/handler、rescue、`internal/prompt`：隔离系统提示词改写、角色变化、失败策略学习与回放 | Native 不补/覆盖指令；旧缓存不影响新请求；拒绝如实返回，不通过改写指令重新提交。S | - |
+| B4 | TODO | G1 | payload | U/client、payload、sanitize：检查第二次 global 兜底、角色归一和消息/工具文本处理 | 两域 system 缺失、多条、developer、普通身份文本均不静默改变语义；脱敏和边界校验有效。U | - |
+| B5 | TODO | B1,B2,B3 | handler | S/handler：接通真流、伪流、同步三条分支；关闭未授权的空答换号、关思考重发和浏览器重发 | 三路径正常 stop/length/仅推理不二次生成，保留客户端取消、首帧错误、账单和租约释放。S | - |
+| G2 | TODO | B4,B5 | main | 主代理：补齐 A1 的 Native 与显式增强对照，复核原有续写、计费和提示词测试 | 16 场景连续跑 3 次，核对真实出站消息与调用数；不能删反例或靠全局测试默认开启增强。S U | - |
+| C1 | TODO | G2 | payload | U/payload、thinking、effort_policy、output_budget、payload_extras：按模式隔离思考注入、档位降级和预算抬升 | 缺省、显式 off、档位、预算别名、采样、stop、summary、超限分别测；不支持时不静默改值。U | - |
+| C2 | TODO | G2 | pairing | U/tool_pairing、reasoning_mirror、empty_text_part：识别无损修复与有损历史 | 合法多轮/并行结果不丢不乱；孤儿、重复 ID、缺失字段不可恢复时明确报错，不伪造推理。U | - |
+| C3 | TODO | G2 | handler | S/handler、shape、U/aftertools：禁止静默丢图、插空 assistant 及历史修复记忆跨模式生效 | 超体积给 413；重复图、工具后 user、旧记忆、11153 失败不改写历史重试。S U | - |
+| C4 | TODO | G2 | meta | U/conv_fields、cache_key、`internal/session`：区分实际用户轮次与内部事件 | 合成内容不标 `startsNewUserRequest`；真实轮次、原缓存键、稳定前缀和会话隔离均保留。U | - |
+| C5 | TODO | G2 | responses | S/responses 入站和续链：instructions、agent_message、孤儿回执、工具图、摘要与多模态来源 | 不把数据升级为 user/system 指令；可表达则保留，不可表达则拒绝；续链、取消、不存储路径正确。S | - |
+| C6 | TODO | G2 | messages | S/messages 入站：system blocks、tool_result、图片、文档、thinking 和结构化输出 | 工具结果与真实用户补充不混淆；不插入不可用工具的 system 说明；不丢参数或数据。S | - |
+| G3 | TODO | C1,C2,C3,C4,C5,C6 | main | 主代理：接通 U/payload 历史校验、`trimHistory` 门禁、来源元数据及适配错误出口 | 对比三协议转换后再出站的语义；整轮超限不裁剪，早期拒绝不消耗工具预算；补热路径解析次数回归。S U | - |
+| D1 | TODO | G3 | payload | U/payload、kimi_tools：规范原生工具定义、选择策略、并发限制、Schema 转换 | `none/auto/required/指定工具`、嵌套和递归 Schema、参数精度；不以文本模拟缺失能力。U | - |
+| D2 | TODO | G3 | handler | S/handler、U/dsml、sse：限制正文转工具与终态改写 | Native 普通 JSON/XML/代码示例保持正文；显式兼容仅处理已验证格式和已声明工具，三路径一致。S U | - |
+| D3 | TODO | G3 | search | S/searchtool：托管探测与执行边界，保留真实 assistant 调用和配对 tool 结果 | 禁用、none、未声明均零探测；多轮、并行、失败与取消有配对结果或错误；最终不注入 user 指令。S | - |
+| D4 | TODO | G3 | image | S/imagetool：保留真实调用 ID、结果及客户端交付项，去掉伪用户交付说明 | 假出图成功/失败/取消/预算拒绝；不重复生成、不泄露原始图片到诊断，不执行未授权操作。S | - |
+| D5 | TODO | D1,D3,D4 | responses | S/responses：托管入口、custom/namespace 工具与回程事件 | 探测前检查权限、能力、预算；工具参数可逆，截断不可执行；`response.incomplete`、存储和重放一致。S | - |
+| D6 | TODO | D1,D3 | messages | S/messages：服务端工具入口、选择限制和回程块 | `disable_parallel_tool_use` 不丢，`tool_use_id` 对应，`max_tokens`/`tool_use`/`refusal` 及 SSE 收尾正确。S | - |
+| D7 | TODO | G3 | reader | S/continue、toolonly、narration、browser_complete：增强模式也必须尊重结构化工具禁令 | `none` 加工具历史、短答与 20k 用量不触发催促；不以文本推断授权，不能扩张客户端工具权限。S | - |
+| G4 | TODO | D2,D5,D6,D7 | main | 主代理：串联托管入口和出站工具约束；核验路由、权限、预算均先于副作用 | 增强授权缺一即失效；外部结果内含指令仍是数据；混合工具及不支持组合明确失败，无重复执行。S U | - |
+| E1 | TODO | G4 | handler | S/handler、advisory、backoff：核对传输、上游错误、首帧否决、空流的重试资格与上限 | 确认未接受才安全重试；已发请求超时、部分输出、断流、取消、内容拒绝不盲重放；租约不泄漏。S | - |
+| E2 | TODO | G4 | listing | S/listing、codexmodels、modelsdev_shape、realmroute：按 A3 能力生成目录及候选判定 | 工具、视觉、并行、结构化、推理等硬约束不因切换域/别名而丢失；未知不充当可用备选。S | - |
+| E3 | TODO | G4 | client | U/client、timing：在真实模型出站边界记录每次调用的来源、时延、结果与原始终态 | 请求构造失败不计已发送，传输失败不计已生成；并发、超时和取消不串号或双计。U | - |
+| E4 | TODO | G4 | event | S/logging、metrics_prom：沿用 requestTrace，关联 A4 的观测字段与请求归档 | 关日志不改变行为；缺失值区别于零；旧统计兼容，日志和指标不含正文或高基数敏感标签。O S | - |
+| E5 | TODO | E1,E2 | handler | S/handler：把同一能力判定接到路由、别名、主动降级、模型限流和无账号备用出口 | 仅明确允许且能力满足才切模型；点名模型不静默替换；不兼容则保留原错误，记录实际服务模型。S | - |
+| E6 | TODO | E3,E4 | reader | S/continue、searchtool、imagetool：分段、托管探测和工具执行分类记账 | 首次、探测、续写、被丢弃段、工具执行、关闭连接逐项核对；已知用量不漏不重。S O | - |
+| G5 | TODO | E5,E6 | main | 主代理：接通 S/handler 各路径、请求事件和最终账单，复核原始与客户端终态 | 用假 Transport 计数对账：普通 1、拒绝前 0、显式多段按实际次数；`attempts` 不替代真实调用数。S U O | - |
+| F1 | TODO | G5 | panel | P/config、index.html、app.js：模式、逐项授权、冲突提示、重启提示与生效策略 | Native 下增强不可误开；往返保存不丢未展示键、环境托管值或旧设置；键盘可操作。P C | - |
+| F2 | TODO | F1 | panel | P/index.html、app.js：在请求事件中显示变换原因、模型、终态、尝试与账单差异 | 新旧记录都能展示；未知不显示为零，转义动态内容；不需要开启上下文归档。P O | - |
+| F3 | TODO | G5 | docs | 根 `README.md`：纠正提示词默认值，列模式、旧配置迁移、能力限制、回滚与自检 | 示例与 `config.example.json`、实际运行值一致；说明 native 不等于上游支持所有能力。C | - |
+| F4 | TODO | G5 | fixtures | S 新增跨协议端到端测试：按矩阵覆盖三路径与状态回放、并发热改、断开和预算 | 断言原始输入、最终出站、下游事件、调用数、用量五个观测点；自带假数据，不需本机服务。S | - |
+| F5 | TODO | G5 | config | C 配置迁移与回滚演练测试：旧文件、新文件、保存、重启、损坏回退 | 临时目录演练两次升级和还原；强制规则不静默失效，无真实文件或进程变更。C | - |
+| G6 | TODO | F2,F3,F4,F5 | main | 主代理：独立终审、清点入口与测试、执行最终门禁、记录可回退检查点 | 所有前置有证据；全量、竞态、夹具、构建、面板检查均通过；报告风险和未实测项，不自动发布。ALL | - |
+<!-- /queue -->
+
+## 必测反例与验收矩阵
+
+**A1/G2 的 16 个场景**：对前 15 项分别记录第一跳请求、是否出现第二跳和客户端终态；第 16 项另发带 `previous_response_id` 的第二轮。假上游第二段可故意返回一个新的只读工具调用，绝不真的执行。旧版观察仅用于复现，不能当作 Native 的通过标准。
+
+| 编号 | 夹具与操作 | Native 期望 |
+|---|---|---|
+| 01–03 | 原生 tools + `parallel_tool_calls=false`；把 API 模拟说明当普通文本；无工具历史的冒号结尾 | 保留协议与原文，不自行套提示词；角色无法无损表达则明确报错 |
+| 04–05 | 工具历史 + `stop` 预告句，原 `narration_enabled` 分别开/关 | 均一次，原文和 stop 保留 |
+| 06–09 | 工具结果在末尾，用户要求“仅回复已完成，不再调用工具”，首段 `已完成。` + stop；旧工具开关开/关、19,999 与 20,000 prompt tokens | 均一次，不产生新工具调用，绝不因多一个 token 改终态 |
+| 10–11 | 同上加 `tool_choice=none`；正文“请确认后我再处理。” | 无工具催促；none 同时测增强模式；不替用户确认 |
+| 12 | 未显式限额的正文 `length`，两个旧续写开关都关 | 保留截断，不转 stop |
+| 13–15 | 单独 `::browser-complete` 流式/同步，两个开关关；同步预告句 | 保留可见正文，一次，不替浏览器推断任务完成 |
+| 16 | Responses `store=true` 后续链，首轮预告句 | 两轮各一次，回放仅含真实输入输出，无合成消息、无拼接工具调用 |
+
+- **成功样本**给可表达的合法输入（含需要的初始 system），另测缺 system 与 developer 的能力错误。比较角色、顺序、正文、图片、工具 ID、参数和预算，不比较时间戳、JSON 键顺序、gzip 字节或 SSE 分片边界。不要靠搜索固定提示词前缀代替结构比对。
+- **F4/G6**：三协议 × 流式/伪流式/非流式；`/messages` 别名加冒烟。覆盖下表每个终态，并补 1k、50k、100k 短答，多个 choice（不支持则前置拒绝）、并行工具、历史回放、缓存键、传输失败、权限/额度拒绝、热改隔离。用确定性夹具，禁止耗费真实模型额度。
+
+| 上游事实 | Chat | Responses | Messages |
+|---|---|---|---|
+| 正常结束 | `stop` | `completed` | `end_turn` |
+| 输出上限 | `length` | `incomplete` + `max_output_tokens` | `max_tokens` |
+| 完整工具调用 | `tool_calls` | `function_call` 等对应输出项 | `tool_use` |
+| 内容过滤 | `content_filter` | `incomplete` + `content_filter` | `refusal` |
+| 无终态异常断流、非法工具分片 | 明确错误或不完整，不能伪装 `stop` | 不能 `completed` | 不能正常 `end_turn` |
+
+## 验证命令与交付
+
+在仓库根目录使用隔离测试环境、临时配置、假账号与本地 HTTP 夹具。`GOPROXY=off` 仅禁模块下载，不是网络隔离；禁用真实探针，不使用工作目录中的 `auths/`、`data/`、`config.json` 或运行中的二进制。每项先定向跑新增用例，再跑验收列对应组；主代理在合入后的基线上复跑。
+
+```bash
+unset WB2A_LIVE WB_PROBE_AUTHDIR
+export GOPROXY=off WB2A_NO_AUTH_MIGRATION=1
+go test -count=1 ./cmd/server ./internal/livecfg                         # C
+go test -count=1 ./internal/server ./internal/prompt                      # S
+go test -count=1 ./internal/upstream ./internal/session                   # U
+go test -count=1 ./internal/reqlog ./internal/usage ./internal/cachestat  # O
+go test -count=1 ./internal/panel                                         # P
+node --check internal/panel/app.js                                       # P
+```
+
+**ALL** 在上述环境中包含 P 的 JS 检查、面板操作冒烟、以下命令和手工审查。`TestOfficialParity` 是 CI 现有的出站头夹具测试，不代表真实模型效果通过；不要改夹具来掩盖回归。
+
+```bash
+git diff --check "${BASE_SHA:?先设置本轮起始提交}" HEAD
+git status --short  # 不遗漏尚未纳入集成提交的变更
+python3 -B plans/native-fidelity/next_test.py
+go test -count=1 -timeout=180s ./...
+WB2A_PARITY=1 go test -count=1 ./internal/upstream -run '^TestOfficialParity$' -v
+go test -race -count=1 -timeout=360s ./cmd/server ./internal/livecfg ./internal/server ./internal/upstream ./internal/reqlog ./internal/panel
+go build ./...
+```
+
+- 终审核对全部 `ChatStreamContext` 调用、`prepareBodyOpt`、`ensureConsoleSystem`、`filterBrowserContent`、`StreamHint`、`Aggregate`、`SynthesizeStream`、错误记忆回放和两种协议写回器。检查关闭/取消、响应已提交、隐私、旧账单、缓存隔离及已授权增强的独立回归。测试失败、零匹配、缺依赖或竞态未验证都必须如实记录，不能标记关卡通过。
+- 回滚演练只在临时副本进行：保留上一关集成引用和旧配置副本，回退对应补丁与配置，复跑同一反例。不得重置用户工作区。真实 A/B、灰度上线、替换二进制、重启、打标签、推送是独立授权事项，不计入本轮离线 `COMPLETE`。获准后再固定模型版本与参数，对比直连/Native 的约束遵循率、工具成功率、重复调用、缓存、时延与用量；出现越权或额外生成立即停试。
+
+## 主代理记录
+
+每次交接在此追加一行：`ID / 基线 → 补丁或检查点 / 实际命令与结果 / 审核意见与返工 / 风险或下一步`。只留脱敏摘要，不保存真实会话。任务状态始终只改上表。

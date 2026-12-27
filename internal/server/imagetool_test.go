@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -64,7 +66,7 @@ func imageToolCallStream() string {
 
 func newImageToolHandler(f *imageToolFake) *Handler {
 	p := testPoolWith(&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
-	return NewHandler(Config{Pool: p, Upstream: f.client()})
+	return NewHandler(Config{Pool: p, Upstream: f.client(), Policy: livecfg.HostedImage})
 }
 
 func imageToolCDN(t *testing.T) (string, []byte) {
@@ -77,6 +79,46 @@ func imageToolCDN(t *testing.T) (string, []byte) {
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL, png
+}
+
+func TestImageAugmentGate(t *testing.T) {
+	for _, tc := range []struct {
+		name, choice string
+		policy       livecfg.Policy
+	}{
+		{"native", `"auto"`, 0}, {"search", `"auto"`, livecfg.HostedSearch},
+		{"none", `"none"`, livecfg.HostedImage}, {"object", `{"type":"none"}`, livecfg.HostedImage},
+		{"other", `{"type":"function","name":"other"}`, livecfg.HostedImage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &imageToolFake{imgFail: true}
+			h := newImageToolHandler(f)
+			ctx := context.WithValue(context.Background(), behaviorKey{}, &upstream.ChatBehavior{Policy: tc.policy})
+			body, items := h.imageAugment(ctx, []byte(`{"model":"glm-5.2","messages":[{"role":"user","content":"draw"}],"tool_choice":`+tc.choice+`}`), "cn")
+			if f.chatCalls != 0 || len(f.imgBodies) != 0 || body != nil || items != nil {
+				t.Fatalf("probe=%d images=%d", f.chatCalls, len(f.imgBodies))
+			}
+		})
+	}
+}
+
+func checkImagePair(t *testing.T, final map[string]any, status string) {
+	t.Helper()
+	msgs := anySlice(final["messages"])
+	if len(msgs) != 3 || !upstream.ValidChatHistory(msgs) {
+		t.Fatalf("invalid image history (%d messages)", len(msgs))
+	}
+	assistant := msgs[1].(map[string]any)
+	calls := anySlice(assistant["tool_calls"])
+	if assistant["role"] != "assistant" || len(calls) != 1 {
+		t.Fatal("missing assistant call")
+	}
+	call := calls[0].(map[string]any)
+	fn := call["function"].(map[string]any)
+	result := msgs[2].(map[string]any)
+	if call["id"] != "call_1" || fn["name"] != imageToolName || fn["arguments"] != `{"prompt":"中秋电梯广告图"}` || result["role"] != "tool" || result["tool_call_id"] != "call_1" || result["content"] != status {
+		t.Fatal("wrong image call or result")
+	}
 }
 
 // TestResponsesImageGenerationToolNonStream 声明托管 image_generation：
@@ -103,7 +145,7 @@ func TestResponsesImageGenerationToolNonStream(t *testing.T) {
 		t.Fatalf("output 首位应是 image_generation_call：%v", resp.Output)
 	}
 	item := resp.Output[0]
-	if item["status"] != "completed" || item["revised_prompt"] != "中秋电梯广告图" {
+	if item["id"] != "call_1" || item["status"] != "completed" || item["revised_prompt"] != "中秋电梯广告图" {
 		t.Fatalf("输出项形状不对：%v", item)
 	}
 	if raw, err := base64.StdEncoding.DecodeString(asString(item["result"])); err != nil || string(raw) != string(png) {
@@ -115,14 +157,16 @@ func TestResponsesImageGenerationToolNonStream(t *testing.T) {
 	if !bodyHasTool(probe, "image_generation") || probe["model"] != "glm-5.2" {
 		t.Fatalf("探测轮模型/工具不对：model=%v tools=%v", probe["model"], probe["tools"])
 	}
-	// 最终调用不再带托管工具声明，且注入了「图已交付」。
+	// 最终调用不再带托管工具声明，保留原始调用与回执。
 	var final map[string]any
 	_ = decodeJSON(f.chatBodies[len(f.chatBodies)-1], &final)
 	if bodyHasTool(final, "image_generation") {
 		t.Fatalf("最终调用仍带 image_generation：%v", final["tools"])
 	}
-	if last := lastMessage(final); !strings.Contains(last, "出图结果") || !strings.Contains(last, "中秋电梯广告图") {
-		t.Fatalf("最终调用未注入出图结果：%v", last)
+	checkImagePair(t, final, `{"status":"completed"}`)
+	b, _ := json.Marshal(final)
+	if f.chatCalls != 2 || strings.Contains(string(b), asString(item["result"])) {
+		t.Fatal("unexpected replay or image in final request")
 	}
 	// 出图请求：裸模型名 + 模型自己写的提示词。
 	if len(f.imgBodies) != 1 || !strings.Contains(f.imgBodies[0], `"prompt":"中秋电梯广告图"`) ||
@@ -178,7 +222,7 @@ func TestResponsesImageGenerationToolStream(t *testing.T) {
 }
 
 // TestResponsesImageGenerationToolFailsSoft 出图失败不毁整轮：照常回到文本回答，
-// 但注入的是「出图失败」，模型不能假装已生成。
+// 失败作为 tool 回执，不伪造用户消息。
 func TestResponsesImageGenerationToolFailsSoft(t *testing.T) {
 	f := &imageToolFake{cdn: "https://127.0.0.1:1", imgFail: true}
 	h := newImageToolHandler(f)
@@ -195,8 +239,9 @@ func TestResponsesImageGenerationToolFailsSoft(t *testing.T) {
 	}
 	var final map[string]any
 	_ = decodeJSON(f.chatBodies[len(f.chatBodies)-1], &final)
-	if last := lastMessage(final); !strings.Contains(last, "出图接口不可用") {
-		t.Fatalf("失败要如实注入：%v", last)
+	checkImagePair(t, final, `{"status":"failed"}`)
+	if len(f.imgBodies) != 1 || f.chatCalls != 2 {
+		t.Fatal("unexpected replay")
 	}
 }
 

@@ -12,13 +12,17 @@ import (
 	"testing"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
+const pipeImageOK = `{"code":0,"data":{"data":[{"b64_json":"aGk="}],"usage":{"credit":5.71}}}`
+
 // pipeFake 可编程的上游：chat 首轮回「要出图」，之后正常答；出图按次数回放 imgResp。
 type pipeFake struct {
+	probe     string
 	chatCalls atomic.Int32
 	imgCalls  atomic.Int32
 	// imgResp 返回第 n 次（从 1 起）出图的 (HTTP 状态, body, 传输层错误)。
@@ -47,7 +51,10 @@ func (f *pipeFake) handler(accounts ...string) *Handler {
 			}
 			body := sseOK
 			if f.chatCalls.Add(1) == 1 {
-				body = imageToolCallStream()
+				body = f.probe
+				if body == "" {
+					body = imageToolCallStream()
+				}
 			}
 			return &http.Response{StatusCode: 200, Header: sseHdr(), Body: io.NopCloser(strings.NewReader(body))}, nil
 		})},
@@ -58,7 +65,7 @@ func (f *pipeFake) handler(accounts ...string) *Handler {
 	for _, uid := range accounts {
 		auths = append(auths, &auth.Auth{UID: uid, AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
 	}
-	cfg := Config{Pool: testPoolWith(auths...), Upstream: cl}
+	cfg := Config{Pool: testPoolWith(auths...), Upstream: cl, Policy: livecfg.HostedImage}
 	if f.withLog {
 		cfg.RequestLog, cfg.RecordClientInfo = reqlog.New(reqlog.Config{}), true
 	}
@@ -72,6 +79,34 @@ func postImageToolReq(ctx context.Context, h *Handler, stream bool) *httptest.Re
 			`,"tools":[{"type":"image_generation"}]}`)).WithContext(ctx)
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+func TestImageAugmentParallel(t *testing.T) {
+	for _, id := range []string{"call_1", "call_2"} {
+		t.Run(id, func(t *testing.T) {
+			second := `,{"index":1,"id":"` + id + `","type":"function","function":{"name":"image_generation","arguments":"{\"prompt\":\"another\"}"}}`
+			f := &pipeFake{probe: strings.Replace(imageToolCallStream(), `]}}]}`, second+`]}}]}`, 1), imgResp: func(int) (int, string, error) { return 200, pipeImageOK, nil }}
+			h := f.handler("c1")
+			ctx := context.WithValue(context.Background(), behaviorKey{}, &upstream.ChatBehavior{Policy: livecfg.HostedImage})
+			body, items := h.imageAugment(ctx, []byte(`{"model":"glm-5.2","messages":[{"role":"user","content":"draw"}]}`), "cn")
+			if f.chatCalls.Load() != 1 {
+				t.Fatal("expected one probe")
+			}
+			if id == "call_1" {
+				if body != nil || items != nil || f.imgCalls.Load() != 0 {
+					t.Fatal("duplicate ID accepted")
+				}
+				return
+			}
+			if len(items) != 1 || f.imgCalls.Load() != 1 || strings.Contains(string(body), "aGk=") {
+				t.Fatal("unexpected image count or image leaked")
+			}
+			msgs := anySlice(reqBody(t, string(body))["messages"])
+			if len(msgs) != 4 || !upstream.ValidChatHistory(msgs) || msgs[2].(map[string]any)["content"] != `{"status":"completed"}` || msgs[3].(map[string]any)["content"] != `{"status":"skipped","reason":"image_limit"}` {
+				t.Fatal("unpaired or incorrect image results")
+			}
+		})
+	}
 }
 
 // 缺陷 1：探测函数的参数名随工具走（image_generation 写 prompt，web_search 写 query），
@@ -118,7 +153,7 @@ func TestResponsesImageToolBlockedByBudgetGate(t *testing.T) {
 func TestResponsesImageToolNotRejectedAfterImageCrossesLimit(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
-			f := &pipeFake{imgResp: func(int) (int, string, error) { return 200, imageOK, nil }}
+			f := &pipeFake{imgResp: func(int) (int, string, error) { return 200, pipeImageOK, nil }}
 			h := f.handler("c1")
 			h.SetBudgetLimit(10)
 			h.budget.add(5, true)
@@ -138,7 +173,7 @@ func TestResponsesImageToolNotRejectedAfterImageCrossesLimit(t *testing.T) {
 func TestResponsesImageToolStreamDisconnectIs499(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	f := &pipeFake{imgResp: func(int) (int, string, error) { return 200, imageOK, nil }, onImage: cancel}
+	f := &pipeFake{imgResp: func(int) (int, string, error) { return 200, pipeImageOK, nil }, onImage: cancel}
 	h := f.handler("c1")
 	rec := postImageToolReq(ctx, h, true)
 	if rec.Code != 499 || strings.Contains(rec.Body.String(), "response.failed") {

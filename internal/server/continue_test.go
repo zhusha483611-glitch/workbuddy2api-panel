@@ -333,8 +333,7 @@ func TestStreamCutTruncatedAcrossAllProtocols(t *testing.T) {
 }
 
 // TestStreamCutMidToolCallMarksTruncated 断流落在工具调用参数中间（agent 客户端最
-// 常见的形态）：必须仍然补截断终态（guard 里 toolSeen 就是为此），且不与既有工具帧
-// 重复/错序——客户端据此能判断这个调用是残缺的，而不是拿半截 JSON 去执行。
+// 常见的形态）：只补一次错误终态，绝不能把半截参数交给客户端。
 func TestStreamCutMidToolCallMarksTruncated(t *testing.T) {
 	cut := `data: {"id":"c1","object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n" +
 		`data: {"id":"c1","object":"chat.completion.chunk","model":"glm-5.2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"cmd\":"}}]}}]}` + "\n\n"
@@ -351,11 +350,11 @@ func TestStreamCutMidToolCallMarksTruncated(t *testing.T) {
 	if strings.Contains(body, `"finish_reason":"length"`) {
 		t.Fatalf("断流不该补 finish_reason=length:\n%s", body)
 	}
-	if !strings.Contains(body, `"tool_calls"`) {
-		t.Fatalf("工具调用帧应保留:\n%s", body)
+	if strings.Contains(body, `"tool_calls"`) || strings.Contains(body, `"arguments"`) || strings.Contains(body, "call_1") {
+		t.Fatalf("不得下发残缺调用:\n%s", body)
 	}
-	if strings.Index(body, `"tool_calls"`) > strings.Index(body, `"code":"upstream_stream_interrupted"`) {
-		t.Fatalf("error 帧必须落在工具调用帧之后:\n%s", body)
+	if strings.Count(body, "[DONE]") != 1 || strings.Index(body, "[DONE]") < strings.Index(body, `"code":"upstream_stream_interrupted"`) {
+		t.Fatalf("error 帧必须在唯一 DONE 之前:\n%s", body)
 	}
 }
 

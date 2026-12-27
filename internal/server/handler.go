@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -2061,7 +2062,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 	}
 
 	behavior := chatBehavior(r.Context())
-	if toolsForbidden(peek.ToolChoice) {
+	if augment != nil || toolsForbidden(peek.ToolChoice) {
 		// A tool ban also rules out synthetic follow-up turns, regardless of history.
 		local := *behavior
 		local.Policy &^= livecfg.ToolOnly | livecfg.Narration | livecfg.Browser | livecfg.Length | livecfg.Starved | livecfg.Markup
@@ -2889,6 +2890,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		var budgetFloor int64
 		repair := upstream.NewMarkupRepair(markupTools, false)
 		repair.SingleCall = peek.Parallel != nil && !*peek.Parallel
+		validation := upstream.NewToolValidation(declaredTools, peek.ToolChoice, repair.SingleCall, augment != nil)
 		if behavior.Policy.Allows(livecfg.Budget) {
 			budgetFloor = h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)
 		}
@@ -2908,7 +2910,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			// 组装请求上下文做判定）。
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
-			}), upstream.WithToolValidation(), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
+			}), validation.StreamOption(), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
 				// 客户端已断开时上游只是被动跟随，别把断流记成上游故障（日志归因）。
 				upstream.WithClientGoneFn(func() bool { return r.Context().Err() != nil }),
 				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
@@ -3052,6 +3054,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 				} else {
 					st.outcome = reqlog.OutcomeStreamError
 				}
+			case validation.Rejected:
+				st.outcome = reqlog.OutcomeInterrupted
 			case stats.SawToolCalls() && !hasUsage && usageRequested(body):
 				st.outcome = reqlog.OutcomeInterrupted
 				log.Printf("WARN: [server] stream acct=%s model=%s: 工具调用流在末帧 usage 前结束（finish=%q，客户端拿到的参数可能半截）",
@@ -3173,7 +3177,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			return
 		}
 		// 伪流式与同步共用聚合错误出口；客户端尚未收到正文不代表可以重放。
-		mrepair := repair
+		aggregate := func(r io.Reader) (map[string]any, error) { return validation.Aggregate(r, repair) }
 		var resp, billUsage map[string]any
 		var aerr error
 		if peek.Stream {
@@ -3182,7 +3186,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			cont.pseudo = true
 			stats := newChatStatsReaderSince(cont, st.start)
 			stopKeepalive := upstream.PseudoKeepalive(w, h.cfg.HeadKeepalive)
-			resp, aerr = mrepair.Aggregate(stats)
+			resp, aerr = aggregate(stats)
 			stopKeepalive()
 			cont.Close()
 			billUsage = cont.billedUsage()
@@ -3195,7 +3199,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			}
 			st.ttfb = stats.TTFB()
 		} else {
-			resp, aerr = mrepair.Aggregate(rc)
+			resp, aerr = aggregate(rc)
 			rc.Close()
 		}
 		if aerr != nil {
@@ -3283,10 +3287,10 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		// 没有 continueReader，救援在这里做——同预算关思考重发一次、重新聚合。
 		// billUsage 救援重发成功时两次调用 usage 的纯求和（记账口径，与流式 continueReader.billed
 		// 同理）：被丢弃的首个聚合体也是一次计费的上游调用。nil = 只有一次调用，按 resp 记。
-		if !peek.Stream && behavior.Policy.Allows(livecfg.Starved) && aggregateStarved(resp) && bodyHasOutputLimit(body) {
+		if !peek.Stream && !validation.Rejected && behavior.Policy.Allows(livecfg.Starved) && aggregateStarved(resp) && bodyHasOutputLimit(body) {
 			if rb, ok := starvedRetryBodyWithFloor(body, budgetFloor); ok {
 				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
-					if resp2, e3 := mrepair.Aggregate(rc2); e3 == nil {
+					if resp2, e3 := aggregate(rc2); e3 == nil {
 						rc2.Close()
 						// 客户端只收到救援这次的内容，看到的 usage 也只是这次的；记账两次相加。
 						u1, _ := resp["usage"].(map[string]any)
@@ -3313,12 +3317,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		}
 		// 非流式路径不会经过 continueReader。浏览器完成控制标记如果被当成
 		// 普通正文返回，Codex 会把回合直接判完成；这里做同样的单次续写保护。
-		if !peek.Stream && behavior.Policy.Allows(livecfg.Browser) && browserCompleteAggregateText(resp) != "" {
+		if !peek.Stream && !validation.Rejected && behavior.Policy.Allows(livecfg.Browser) && browserCompleteAggregateText(resp) != "" {
 			declared, toolTurn := bodyToolShape(body)
 			if declared || toolTurn {
 				if rb, ok := browserCompleteRetryBody(body, resp, budgetFloor); ok {
 					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
-						if resp2, e3 := mrepair.Aggregate(rc2); e3 == nil {
+						if resp2, e3 := aggregate(rc2); e3 == nil {
 							rc2.Close()
 							u1, _ := resp["usage"].(map[string]any)
 							u2, _ := resp2["usage"].(map[string]any)
@@ -3341,10 +3345,10 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 				}
 			}
 		}
-		if n := mrepair.Converted(); n > 0 {
+		if n := repair.Converted(); n > 0 {
 			log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
 				bareModel, n, len(declaredTools))
-		} else if m := mrepair.Seen(); m > 0 {
+		} else if m := repair.Seen(); m > 0 {
 			log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 				bareModel, m, len(declaredTools))
 		}
@@ -3378,6 +3382,9 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		st.outcome = reqlog.OutcomeSuccess
 		// 非流式（含伪流式聚合）同样要认异常终态：上游在聚合体里用 abort/error 收尾，
 		// 此前这里无条件记 success（面板查不到失败请求，issue #432）。
+		if validation.Rejected {
+			st.outcome = reqlog.OutcomeInterrupted
+		}
 		st.finishReason = responseFinishReason(resp)
 		if abnormalFinishReason(st.finishReason) {
 			if r.Context().Err() != nil {
@@ -4406,10 +4413,10 @@ func writeModelQuotaError(w http.ResponseWriter, code int, msg, hint string, ext
 }
 
 // toolNamesIfPresent 是 ToolNameAllowlist 的廉价前置闸门：body 里没有 "tool
-// 或 "function 这类键前缀时不可能出现工具名，直接返回 nil（与解析结果为空的
+// 或 "function 这类键前缀且没有 Unicode 转义时，直接返回 nil（与解析结果为空的
 // 语义一致）。文本里偶然出现这些词只会多解析一次，不改变结果。
 func toolNamesIfPresent(body []byte) map[string]bool {
-	if !bytes.Contains(body, []byte(`"tool`)) && !bytes.Contains(body, []byte(`"function`)) {
+	if !bytes.Contains(body, []byte(`"tool`)) && !bytes.Contains(body, []byte(`"function`)) && !bytes.Contains(body, []byte(`\u`)) {
 		return nil
 	}
 	return upstream.ToolNameAllowlist(body)

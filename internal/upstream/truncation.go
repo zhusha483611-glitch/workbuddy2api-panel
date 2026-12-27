@@ -11,6 +11,8 @@ package upstream
 
 import (
 	"encoding/json"
+	"log"
+	"sort"
 	"strings"
 )
 
@@ -37,24 +39,162 @@ func completeArguments(calls []map[string]any) bool {
 	return true
 }
 
-// Track arguments only until the terminal; ordinary text streams allocate nothing.
-type toolFragments map[int]*strings.Builder
-
-func (f toolFragments) add(tc map[string]any) {
-	idx, _ := tc["index"].(float64)
-	fn, _ := tc["function"].(map[string]any)
-	args, _ := fn["arguments"].(string)
-	if f[int(idx)] == nil {
-		f[int(idx)] = new(strings.Builder)
-	}
-	f[int(idx)].WriteString(args)
+// ToolValidation belongs to one upstream response. Nil names leave native calls
+// unrestricted; an empty non-nil set denies all (including hosted final turns).
+type ToolValidation struct {
+	names    map[string]bool
+	single   bool
+	Rejected bool
 }
 
-func (f toolFragments) incomplete() bool {
-	for _, args := range f {
-		if isTruncatedArguments(args.String()) {
-			return true
+func NewToolValidation(names map[string]bool, choice any, single, hosted bool) *ToolValidation {
+	name, ok := chatToolChoice(choice)
+	switch {
+	case hosted || !ok || name == "none":
+		names = map[string]bool{}
+	case name != "" && name != "auto" && name != "required":
+		names = map[string]bool{name: names[name]}
+	}
+	return &ToolValidation{names: names, single: single}
+}
+
+// Keep only tool data. Index wins, then id, then the most recent call for
+// unindexed argument continuations. Never let a later fragment change identity.
+type toolBatch struct {
+	calls      map[int]*toolCallParts
+	ids        map[string]int
+	next, last int
+	invalid    bool
+}
+
+type toolCallParts struct {
+	id, typ, name string
+	args          strings.Builder
+}
+
+func (b *toolBatch) seen() bool { return b.invalid || len(b.calls) > 0 }
+
+func (b *toolBatch) collect(c map[string]any, finished bool) {
+	if fr, _ := c["finish_reason"].(string); finished && fr != "" && b.seen() {
+		b.invalid = true
+	}
+	for _, key := range []string{"delta", "message"} {
+		d, _ := c[key].(map[string]any)
+		raw := d["tool_calls"]
+		if raw == nil {
+			continue
+		}
+		delete(d, "tool_calls")
+		calls, ok := raw.([]any)
+		if !ok || (finished && len(calls) > 0) {
+			b.invalid = true
+			continue
+		}
+		for _, rawCall := range calls {
+			tc, ok := rawCall.(map[string]any)
+			if !ok || !b.add(tc) {
+				b.invalid = true
+			}
 		}
 	}
-	return false
+}
+
+func (b *toolBatch) add(tc map[string]any) bool {
+	if b.calls == nil {
+		b.calls = make(map[int]*toolCallParts)
+		b.ids = make(map[string]int)
+	}
+	id, _ := tc["id"].(string)
+	prev, known := b.ids[id]
+	idx := b.last
+	if raw, exists := tc["index"]; exists {
+		n, ok := raw.(float64)
+		if !ok || n < 0 || float64(int(n)) != n {
+			return false
+		}
+		idx = int(n)
+	} else if known {
+		idx = prev
+	} else if id != "" || len(b.calls) == 0 {
+		for b.calls[b.next] != nil {
+			b.next++
+		}
+		idx = b.next
+	}
+	b.last = idx
+	call := b.calls[idx]
+	if call == nil {
+		call = new(toolCallParts)
+		b.calls[idx] = call
+	}
+	if id != "" {
+		if known && prev != idx || call.id != "" && call.id != id {
+			return false
+		}
+		call.id = id
+		b.ids[id] = idx
+	}
+	fn, _ := tc["function"].(map[string]any)
+	if tc["function"] != nil && fn == nil {
+		return false
+	}
+	if typ, _ := tc["type"].(string); typ != "" {
+		if typ != "function" {
+			return false
+		}
+		call.typ = typ
+	}
+	if name, _ := fn["name"].(string); name != "" {
+		if call.name != "" && call.name != name {
+			return false
+		}
+		call.name = name
+	}
+	if raw := fn["arguments"]; raw != nil {
+		args, ok := raw.(string)
+		if !ok {
+			return false
+		}
+		call.args.WriteString(args)
+	}
+	return true
+}
+
+func (b *toolBatch) complete(v *ToolValidation, finish string) []map[string]any {
+	valid := !b.invalid && (finish == "tool_calls" || finish == "stop")
+	indices := make([]int, 0, len(b.calls))
+	for idx := range b.calls {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	calls := make([]map[string]any, 0, len(indices))
+	for _, idx := range indices {
+		parts := b.calls[idx]
+		name := parts.name
+		fn := map[string]any{"name": name, "arguments": parts.args.String()}
+		call := map[string]any{"index": idx, "function": fn}
+		if parts.id != "" {
+			call["id"] = parts.id
+		}
+		if parts.typ != "" {
+			call["type"] = parts.typ
+		}
+		if v != nil {
+			if name == "" {
+				log.Printf("WARN: [upstream] 上游给了工具调用但缺函数名（idx=%d）→ 拒绝整批调用", idx)
+				valid = false
+			}
+			if v.names != nil && !v.names[name] || v.single && len(indices) > 1 {
+				valid = false
+			}
+		}
+		calls = append(calls, call)
+	}
+	if !valid || !completeArguments(calls) {
+		if v != nil {
+			v.Rejected = true
+		}
+		return nil
+	}
+	return calls
 }

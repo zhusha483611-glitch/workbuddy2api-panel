@@ -13,11 +13,11 @@ import (
 // sanitizeFeatures 特征预检：任一命中才进入净化（strings.Contains 快速路径，
 // 普通请求全不中 → 原样返回，零分配）。
 var sanitizeFeatures = []string{
-	"x-anthropic-billing-header", // header 键值段键名
-	"cc_entrypoint=",             // 尾随裸键值（截断前缀即可命中）
-	"You are Claude Code",        // 身份句（截断前缀即可命中）
-	"You are an interactive agent in TraeCode", // Trae 自述句（同上，前缀即可命中）
-	"Main branch (",              // 注入指令句（截断前缀即可命中）
+	"x-anthropic-billing-header",                      // header 键值段键名
+	"cc_entrypoint=",                                  // 尾随裸键值（截断前缀即可命中）
+	"You are Claude Code",                             // 身份句（截断前缀即可命中）
+	"You are an interactive agent in TraeCode",        // Trae 自述句（同上，前缀即可命中）
+	"Main branch (",                                   // 注入指令句（截断前缀即可命中）
 	"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
 	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
 	"11128",                                           // 上游反探测：裸数字错误码
@@ -241,6 +241,27 @@ func sanitizeText(text string) string { return sanitizeTextWith(text, false) }
 // sanitizeTextIdentity 身份消息（system/developer）专用：在全局规则之外再应用身份类规则
 // （品牌词）。sanitize_brand_scope=all 时非身份消息也走这条（与上游既有行为一致）。
 func sanitizeTextIdentity(text string) string { return sanitizeTextWith(text, true) }
+
+// With metadata protection enabled, reject rather than forward private fields or rewrite text.
+func hasPrivateMetadata(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		for _, child := range x {
+			if hasPrivateMetadata(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range x {
+			if hasPrivateMetadata(child) {
+				return true
+			}
+		}
+	case string:
+		return containsFoldASCII(x, "x-anthropic-billing-header:") || containsFoldASCII(x, "cc_entrypoint=")
+	}
+	return false
+}
 
 // sanitizeTextWith 按「是否应用身份类规则」净化单段文本。
 //

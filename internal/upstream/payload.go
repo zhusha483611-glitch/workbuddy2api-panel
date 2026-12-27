@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 )
 
 // ErrLossyConversion is a request error: never retry a changed body on another account.
@@ -130,14 +132,19 @@ func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[strin
 //   - requested 在 injectThinking 之前抓取，因此不含网关补的默认档——它回答
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
-func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, behavior ...*ChatBehavior) ([]byte, string, string) {
-	if len(src) == 0 {
-		return src, "", ""
-	}
+func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string) ([]byte, string, string) {
+	out, req, eff, _ := prepareChatBody(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, convReqID, traceID, cliVersion, nil)
+	return out, req, eff
+}
+
+func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, behavior *ChatBehavior) ([]byte, string, string, error) {
 	prepareBodyParses.Add(1)
 	var obj map[string]any
-	if err := json.Unmarshal(src, &obj); err != nil {
-		return src, "", ""
+	if err := json.Unmarshal(src, &obj); err != nil || obj == nil {
+		return src, "", "", ErrLossyConversion
+	}
+	if behavior != nil && sanitize && hasPrivateMetadata(obj) {
+		return nil, "", "", ErrLossyConversion
 	}
 	// 先剥 realm 前缀：后续 injectCatalogMaxTokens / clampGPTMinMaxTokens /
 	// injectThinking / normalizeReasoningEffort 都按裸模型名查表，晚一步就会查空。
@@ -167,8 +174,10 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	}
 	normalizeToolChoice(obj)
 	normalizeToolPatterns(obj)
-	normalizeRoles(obj)
-	normalizeMessageContent(obj)
+	if behavior == nil {
+		normalizeRoles(obj)
+		normalizeMessageContent(obj)
+	}
 	normalizeImageURL(obj)
 	normalizeStop(obj)
 	dropReasoningContentParts(obj)
@@ -230,7 +239,7 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	// 再挪动等于漏掉被挪过去的那一段），也必须在 sanitize 之后（只含指纹的 text 段会被
 	// 净化洗成空串，先补位的话出站仍带 ""，照样 11151）。
 	mirrorUpstreamReasoning(obj)
-	if sanitize {
+	if sanitize && (behavior == nil || behavior.Policy.Allows(livecfg.Prompt)) {
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs, brandGlobal)
 		}
@@ -260,9 +269,9 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	maskOutboundMessages(obj)
 	out, err := json.Marshal(obj)
 	if err != nil {
-		return src, requested, effort
+		return src, requested, effort, ErrLossyConversion
 	}
-	return out, requested, effort
+	return out, requested, effort, nil
 }
 
 // trimHistory 只保留最近 keep 轮对话（issue #99）：一轮 = 一条 user 消息，连同其后

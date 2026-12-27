@@ -89,7 +89,10 @@ func TestBodyHistoryTraceStamped(t *testing.T) {
 		{"role":"assistant","content":"done","traceId":"keep-me"}
 	]}`)
 	c := New()
-	out, _, _ := c.prepareBody(body, "global", "u-1", "sess-a", "turn-1", trace)
+	out, _, _, err := c.prepareBody(body, "global", "u-1", "sess-a", "turn-1", trace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var obj struct {
 		Messages []map[string]any `json:"messages"`

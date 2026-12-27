@@ -2885,6 +2885,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 按模型绑定：entry 记录本会话最近成功的模型，过期判定用该模型的粘性 TTL。
 			h.cfg.Session.BindForModel(bindKey, acct.UID, stickyModelFor(curModel))
 		}
+		var budgetFloor int64
+		if behavior.Policy.Allows(livecfg.Budget) {
+			budgetFloor = h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)
+		}
 		if peek.Stream && !h.cfg.PseudoStream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
@@ -2893,11 +2897,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 显式限额 / 工具参数截断 / 续写请求失败 → 自动降级为今天的截断终态。
 			// 本轮生效档位对应的输出预算下限：续写/救援段从原始 body 重建，靠它把
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
-			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
-				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
-			live := h.loadLive()
-			cont.narrationOff = live.NarrationOff
-			cont.toolOnlyOff = live.ToolOnlyOff
+			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc, budgetFloor)
 			defer cont.Close()
 			stats := newChatStatsReaderSince(cont, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
@@ -2910,7 +2910,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			repair := upstream.NewMarkupRepair(declaredTools, true)
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
-			}), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
+			}), upstream.WithToolValidation(), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
 				// 客户端已断开时上游只是被动跟随，别把断流记成上游故障（日志归因）。
 				upstream.WithClientGoneFn(func() bool { return r.Context().Err() != nil }),
 				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
@@ -2938,9 +2938,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					fail(acct.UID)
 				}
 				if hv.Payload == "" {
-					// 零有效帧：上游缺陷，不是账号的问题（不罚号），但换号值得一试。
-					lastErr = sErr
-					log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (no byte written, rotating)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
+					// An empty 200 does not prove that generation never started.
+					st.status = http.StatusBadGateway
+					writeOpenAIError(w, st.status, "upstream_parse", sErr.Error())
+					return
 				} else {
 					// 帧内错误没有独立 HTTP 状态：末端映射只看 Kind，Status 仅作信封占位。
 					kind := frameKind
@@ -3173,56 +3174,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			rc.Close()
 			return
 		}
-		// 伪流式：先聚合、成功后再合成 SSE。断流/空完成发生在客户端零内容阶段，
-		// 因此可以按账号轮转换号；聚合期间只写 SSE 注释帧保活。
-		var pseudoResp map[string]any
+		// 伪流式与同步共用聚合错误出口；客户端尚未收到正文不代表可以重放。
+		var resp, billUsage map[string]any
+		var aerr error
 		if peek.Stream {
 			st.status = http.StatusOK
-			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
-				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
-			live := h.loadLive()
-			cont.narrationOff = live.NarrationOff
-			cont.toolOnlyOff = live.ToolOnlyOff
+			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc, budgetFloor)
 			cont.pseudo = true
 			stats := newChatStatsReaderSince(cont, st.start)
 			stopKeepalive := upstream.PseudoKeepalive(w, h.cfg.HeadKeepalive)
-			var aerr error
-			pseudoResp, aerr = upstream.Aggregate(stats)
+			resp, aerr = upstream.Aggregate(stats)
 			stopKeepalive()
-			// 显式 Close，不 defer：伪流式失败会 continue 下一轮，defer 会把每个失败段的
-			// fd 堆到函数返回才释放（现有流式分支能 defer 是因为它只尝试一次就 return）。
 			cont.Close()
-			if aerr != nil {
-				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
-				st.status = http.StatusServiceUnavailable
-				st.outcome = reqlog.OutcomeStreamError
-				lastErr = aerr
-				fail(acct.UID)
-				if r.Context().Err() != nil {
-					st.status = 499
-					st.outcome = reqlog.OutcomeInterrupted
-					break
-				}
-				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 聚合失败（客户端零内容）换号: %s",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, logfmt.Truncate(aerr.Error(), 200))
-				if !rotateBackoff(i, r.Context()) {
-					break
-				}
-				continue
-			}
-			if upstream.EmptyCompletion(pseudoResp) {
-				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
-				st.status = http.StatusServiceUnavailable
-				st.outcome = reqlog.OutcomeStreamError
-				lastErr = errors.New("empty upstream completion")
-				fail(acct.UID)
-				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 空完成（零正文/零工具）换号",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel)
-				if !rotateBackoff(i, r.Context()) {
-					break
-				}
-				continue
-			}
+			billUsage = cont.billedUsage()
 			// 聚合期间 stats 看到的 usage.quota / thinking 与流式路径同口径。
 			if _, pct, resetAt, ok := stats.Quota(); ok {
 				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
@@ -3231,99 +3195,97 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.think = n
 			}
 			st.ttfb = stats.TTFB()
-		}
-		resp := pseudoResp
-		if !peek.Stream {
-			var aerr error
+		} else {
 			resp, aerr = upstream.Aggregate(rc)
 			rc.Close()
-			if aerr != nil {
-				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
-				// 调用方先走了（前置 CDN 回源超时、AsyncOpenAI 类客户端 timeout、用户点停止）：
-				// 上游当时还在正常输出，网关也没出错。此前一律记 502 upstream_parse，把别人掐断
-				// 报成上游故障——线上一天 11 次，全部恰好 total=15.0s、tok=-、do=1~3s（上游头已回、
-				// 正文还在流），src 全是 43.174/43.175 的 EdgeOne 回源节点。
-				// 实测（2026-10-29）：EdgeOne 回源默认 15s 超时，直连与非 EdgeOne 入口同请求 39.4s / 16.8s 均 200。
-				// 499 = nginx 的 client closed request，与真 5xx 一眼可分；不写响应体（连接已关）。
-				// 文案保留错误原文（含 "context canceled"），错误汇总按「客户端中断/info」归类。
-				if cerr := r.Context().Err(); cerr != nil {
-					log.Printf("WARN: [server] sync acct=%s model=%s: 调用方断开（%v），上游输出已丢弃（CDN 回源超时常见于 EdgeOne 默认 15s）",
-						logfmt.Label(acct.UID, acct.Nickname), bareModel, cerr)
-					st.status = 499
-					st.outcome = reqlog.OutcomeInterrupted
-					return
-				}
-				// 流内业务/额度错误帧（HTTP 200 内嵌，见 upstream.StreamFrameError）：
-				// 聚合体没有任何正文/推理/工具调用，客户端一个字节都没收到，这次尝试
-				// 对客户端无痕——按首帧否决同口径处置账号并换号，而不是把 200 空成功
-				// 写回去（修复前额度错误被静默吞掉，账号不罚也不换）。
-				var fe *upstream.StreamFrameError
-				if errors.As(aerr, &fe) {
-					kind := fe.Kind()
-					st.status = http.StatusServiceUnavailable
-					st.outcome = reqlog.OutcomeStreamError
-					if _, requestLevel := requestErrorCodes[kind]; requestLevel {
-						// 请求级错误与账号无关：只释放租约、不解绑会话，
-						// 与 HTTP ≥400 / 首帧否决路径同口径。
-						failKeepBinding(acct.UID)
-					} else {
-						fail(acct.UID)
-					}
-					if code, ok := requestErrorCodes[kind]; ok {
-						log.Printf("WARN: [server] sync acct=%s model=%s: request-level error frame kind=%s payload=%s (not rotating)",
-							logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
-						writeOpenAIErrorHint(w, http.StatusBadRequest, code, fe.Payload,
-							h.hintOf(kind, fe.Payload, bareModel, reqHasImage, nil))
-						st.status = http.StatusBadRequest
-						st.outcome = reqlog.OutcomeHTTPError
-						return
-					}
-					// 与 HTTP ≥400 路径同口径：模型级冷却按本轮实际出站的模型记账。
-					h.applyErrorPolicy(acct.UID, kind, fe.Payload, curModel, nil)
-					if kind == upstream.ErrSoftRate {
-						source := ratelimit.LimitSourceUpstream429
-						code := 429
-						if upstream.IsModelRateLimit(fe.Payload) {
-							source, code = ratelimit.LimitSourceUpstream6004, 6004
-						}
-						resetAt, _ := upstream.ParseRateReset(fe.Payload)
-						h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, fe.Payload, resetAt)
-					}
-					if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(fe.Payload) &&
-						!upstream.IsModelBusy(fe.Payload) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
-						i--
-						continue
-					}
-					lastErr = &upstream.Error{Kind: kind, Msg: fe.Payload}
-					log.Printf("WARN: [server] sync acct=%s model=%s: upstream error frame kind=%s payload=%s (rotating)",
-						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
-					// 11140 风控限制与 HTTP / 首帧否决路径同口径：就地停手，
-					// 不把下一个号也送进去。
-					if h.noteRestriction(acct, kind, fe.Payload) {
-						break
-					}
-					if !rotateBackoff(i, r.Context()) {
-						break // ctx 取消：终止轮转（流内错误帧换号退避）
-					}
-					continue
-				}
-				// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
-				// 与流式空流那条 WARN 对称——此前这条只写响应不落日志，运维侧只能看到
-				// 一行 sync 502，无从判断是上游空体还是别的（同一失败在流式路径有 WARN）。
-				log.Printf("WARN: [server] sync acct=%s model=%s: upstream parse failed: %v", logfmt.Label(acct.UID, acct.Nickname), bareModel, aerr)
-				writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", aerr.Error())
-				st.status = http.StatusBadGateway
-				st.outcome = reqlog.OutcomeHTTPError
+		}
+		if aerr != nil {
+			bd, bc, _, bhc := billedDelta(billUsage)
+			recordAttempt(acct.UID, bd, bc, bhc, attemptStarted, 0)
+			// 调用方先走了（前置 CDN 回源超时、AsyncOpenAI 类客户端 timeout、用户点停止）：
+			// 上游当时还在正常输出，网关也没出错。此前一律记 502 upstream_parse，把别人掐断
+			// 报成上游故障——线上一天 11 次，全部恰好 total=15.0s、tok=-、do=1~3s（上游头已回、
+			// 正文还在流），src 全是 43.174/43.175 的 EdgeOne 回源节点。
+			// 实测（2026-10-29）：EdgeOne 回源默认 15s 超时，直连与非 EdgeOne 入口同请求 39.4s / 16.8s 均 200。
+			// 499 = nginx 的 client closed request，与真 5xx 一眼可分；不写响应体（连接已关）。
+			// 文案保留错误原文（含 "context canceled"），错误汇总按「客户端中断/info」归类。
+			if cerr := r.Context().Err(); cerr != nil {
+				log.Printf("WARN: [server] sync acct=%s model=%s: 调用方断开（%v），上游输出已丢弃（CDN 回源超时常见于 EdgeOne 默认 15s）",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, cerr)
+				st.status = 499
+				st.outcome = reqlog.OutcomeInterrupted
 				return
 			}
+			// 流内业务/额度错误帧（HTTP 200 内嵌，见 upstream.StreamFrameError）：
+			// 聚合体没有任何正文/推理/工具调用，客户端一个字节都没收到，这次尝试
+			// 对客户端无痕——按首帧否决同口径处置账号并换号，而不是把 200 空成功
+			// 写回去（修复前额度错误被静默吞掉，账号不罚也不换）。
+			var fe *upstream.StreamFrameError
+			if errors.As(aerr, &fe) {
+				kind := fe.Kind()
+				st.status = http.StatusServiceUnavailable
+				st.outcome = reqlog.OutcomeStreamError
+				if _, requestLevel := requestErrorCodes[kind]; requestLevel {
+					// 请求级错误与账号无关：只释放租约、不解绑会话，
+					// 与 HTTP ≥400 / 首帧否决路径同口径。
+					failKeepBinding(acct.UID)
+				} else {
+					fail(acct.UID)
+				}
+				if code, ok := requestErrorCodes[kind]; ok {
+					log.Printf("WARN: [server] sync acct=%s model=%s: request-level error frame kind=%s payload=%s (not rotating)",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
+					writeOpenAIErrorHint(w, http.StatusBadRequest, code, fe.Payload,
+						h.hintOf(kind, fe.Payload, bareModel, reqHasImage, nil))
+					st.status = http.StatusBadRequest
+					st.outcome = reqlog.OutcomeHTTPError
+					return
+				}
+				// 与 HTTP ≥400 路径同口径：模型级冷却按本轮实际出站的模型记账。
+				h.applyErrorPolicy(acct.UID, kind, fe.Payload, curModel, nil)
+				if kind == upstream.ErrSoftRate {
+					source := ratelimit.LimitSourceUpstream429
+					code := 429
+					if upstream.IsModelRateLimit(fe.Payload) {
+						source, code = ratelimit.LimitSourceUpstream6004, 6004
+					}
+					resetAt, _ := upstream.ParseRateReset(fe.Payload)
+					h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, fe.Payload, resetAt)
+				}
+				if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(fe.Payload) &&
+					!upstream.IsModelBusy(fe.Payload) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
+					i--
+					continue
+				}
+				lastErr = &upstream.Error{Kind: kind, Msg: fe.Payload}
+				log.Printf("WARN: [server] sync acct=%s model=%s: upstream error frame kind=%s payload=%s (rotating)",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
+				// 11140 风控限制与 HTTP / 首帧否决路径同口径：就地停手，
+				// 不把下一个号也送进去。
+				if h.noteRestriction(acct, kind, fe.Payload) {
+					break
+				}
+				if !rotateBackoff(i, r.Context()) {
+					break // ctx 取消：终止轮转（流内错误帧换号退避）
+				}
+				continue
+			}
+			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
+			// 与流式空流那条 WARN 对称——此前这条只写响应不落日志，运维侧只能看到
+			// 一行 sync 502，无从判断是上游空体还是别的（同一失败在流式路径有 WARN）。
+			log.Printf("WARN: [server] sync acct=%s model=%s: upstream parse failed: %v", logfmt.Label(acct.UID, acct.Nickname), bareModel, aerr)
+			failKeepBinding(acct.UID)
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", aerr.Error())
+			st.status = http.StatusBadGateway
+			st.outcome = reqlog.OutcomeHTTPError
+			return
 		}
 		// 空截断救援（见 starved.go）：额度被思考吃光、正文零字节。非流式这一侧
 		// 没有 continueReader，救援在这里做——同预算关思考重发一次、重新聚合。
 		// billUsage 救援重发成功时两次调用 usage 的纯求和（记账口径，与流式 continueReader.billed
 		// 同理）：被丢弃的首个聚合体也是一次计费的上游调用。nil = 只有一次调用，按 resp 记。
-		var billUsage map[string]any
-		if aggregateStarved(resp) && bodyHasOutputLimit(body) {
-			if rb, ok := starvedRetryBodyWithFloor(body, h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)); ok {
+		if !peek.Stream && behavior.Policy.Allows(livecfg.Starved) && aggregateStarved(resp) && bodyHasOutputLimit(body) {
+			if rb, ok := starvedRetryBodyWithFloor(body, budgetFloor); ok {
 				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 					if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
 						rc2.Close()
@@ -3352,11 +3314,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		// 非流式路径不会经过 continueReader。浏览器完成控制标记如果被当成
 		// 普通正文返回，Codex 会把回合直接判完成；这里做同样的单次续写保护。
-		if marker := browserCompleteAggregateText(resp); marker != "" {
+		if !peek.Stream && behavior.Policy.Allows(livecfg.Browser) && browserCompleteAggregateText(resp) != "" {
 			declared, toolTurn := bodyToolShape(body)
 			if declared || toolTurn {
-				if rb, ok := browserCompleteRetryBody(body, resp,
-					h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)); ok {
+				if rb, ok := browserCompleteRetryBody(body, resp, budgetFloor); ok {
 					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 						if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
 							rc2.Close()

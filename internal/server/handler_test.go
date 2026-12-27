@@ -3316,10 +3316,8 @@ func TestChatShapeDisabledLeavesBodyUntouched(t *testing.T) {
 	}
 }
 
-// TestPseudoStreamRotatesOnCut 伪流式端到端：第一个账号流内断流（有正文分片、无
-// finish_reason、无 [DONE]）时客户端还没收到任何内容，网关换号重试；第二个账号
-// 正常收尾。客户端只看到第二条流（断流那半句被聚合后丢弃），且终态恰好一个。
-func TestPseudoStreamRotatesOnCut(t *testing.T) {
+// 首个账号已经生成了半句；即使另一个账号能成功也不得替换这次响应。
+func TestPseudoStreamRejectsReplayOnCut(t *testing.T) {
 	cut := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"
 	full := `data: {"id":"c2","choices":[{"index":0,"delta":{"content":"完整回答"}}]}` + "\n\n" +
 		`data: {"id":"c2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}` + "\n\n" +
@@ -3340,25 +3338,12 @@ func TestPseudoStreamRotatesOnCut(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(headKeepaliveStreamBody)))
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
-	}
 	body := rec.Body.String()
-	if strings.Contains(body, "半句") {
-		t.Fatalf("断流账号的内容泄漏给客户端（伪流式应无内容可泄漏）:\n%s", body)
+	if rec.Code != 502 || strings.Count(body, `"error":`) != 1 || !strings.Contains(body, "upstream_parse") || strings.Contains(body, "半句") || strings.Contains(body, "完整回答") || strings.Contains(body, "finish_reason") {
+		t.Fatalf("unexpected terminal: code=%d body=%s", rec.Code, body)
 	}
-	if !strings.Contains(body, "完整回答") {
-		t.Fatalf("换号后的内容没到客户端:\n%s", body)
-	}
-	if n := strings.Count(body, `"finish_reason":"stop"`); n != 1 {
-		t.Fatalf("终态帧出现 %d 次，应恰好 1 次:\n%s", n, body)
-	}
-	requireOneTerminal(t, body)
-	if calls != 2 {
-		t.Fatalf("上游调用 %d 次，应为 2（断流一次 + 换号一次）", calls)
-	}
-	if got := rec.Result().Header.Get("X-Wb-Account"); got != "ps2" {
-		t.Fatalf("X-Wb-Account=%q，应为最终成功的 ps2", got)
+	if got := rec.Result().Header.Get("X-Wb-Account"); calls != 1 || got != "ps1" {
+		t.Fatalf("calls=%d account=%q, want one on ps1", calls, got)
 	}
 }
 

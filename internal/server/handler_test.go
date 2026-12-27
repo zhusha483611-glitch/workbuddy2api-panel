@@ -19,6 +19,7 @@ import (
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/cst"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/prompt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/redisstore"
@@ -2188,9 +2189,7 @@ func TestStatusRequiresAuth(t *testing.T) {
 	}
 }
 
-// TestContentBlockedSplitSystemFirst 11-128 的首选抢救是「拆句留在 system」：
-// 多句 system 被拆成多条 system 消息重试，**不搬到 user**（承载通道不变）。
-// 单句 system 拆不动时才走搬家（见 TestContentBlockedTriggersDegradedRetry）。
+// 保留旧变换夹具的断言，但真实处理器不得把这次变换送往上游。
 func TestContentBlockedSplitSystemFirst(t *testing.T) {
 	var bodies [][]byte
 	up := &upstream.Client{
@@ -2220,17 +2219,14 @@ func TestContentBlockedSplitSystemFirst(t *testing.T) {
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"`+sys+`"},{"role":"user","content":"hi"}]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	if rec.Code != 400 || len(bodies) != 1 || !strings.Contains(rec.Body.String(), "content_blocked") || !strings.Contains(string(bodies[0]), sys) {
+		t.Fatalf("code=%d calls=%d body=%s", rec.Code, len(bodies), rec.Body)
 	}
-	if len(bodies) != 2 {
-		t.Fatalf("want 2 upstream calls, got %d", len(bodies))
+	legacy, ok := applyRescueStep(bodies[0], 1)
+	if !ok {
+		t.Fatal("expected splittable system")
 	}
-	var second map[string]any
-	if err := json.Unmarshal(bodies[1], &second); err != nil {
-		t.Fatalf("second body json: %v", err)
-	}
-	msgs := second["messages"].([]any)
+	msgs := reqBody(t, string(legacy))["messages"].([]any)
 	// 拆成两条 system + 原 user；全文仍在 system 里，user 未被塞入 system 原文。
 	if len(msgs) != 3 {
 		t.Fatalf("want 3 条消息（2 system + 1 user），got %d: %v", len(msgs), msgs)
@@ -2245,11 +2241,7 @@ func TestContentBlockedSplitSystemFirst(t *testing.T) {
 	}
 }
 
-// TestContentBlockedTriggersDegradedRetry 单句 system 拆不动 → 走搬家：
-// passthrough 模式下首请求 400（11-128 文案）→ 重试 → 200，客户端无感。
-// 断言第二次出站的 system 是 Degraded 中性句、system 原文进了首条 user。
-func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
-	// 记录每次出站请求体，断言第二次为 Degraded 文本。
+func TestContentBlockedNeverTriggersDegradedRetry(t *testing.T) {
 	var bodies [][]byte
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -2278,21 +2270,14 @@ func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"原始指纹"},{"role":"user","content":"hi"}]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s (want 200 after degraded retry)", rec.Code, rec.Body)
+	if rec.Code != 400 || len(bodies) != 1 || !strings.Contains(rec.Body.String(), "11128") || strings.Contains(string(bodies[0]), prompt.Degraded) {
+		t.Fatalf("code=%d calls=%d body=%s", rec.Code, len(bodies), rec.Body)
 	}
-	if len(bodies) != 2 {
-		t.Fatalf("want 2 upstream calls (first 400 + retry), got %d", len(bodies))
+	legacy, ok := applyRescueStep(bodies[0], 2)
+	if !ok {
+		t.Fatal("expected movable system in legacy fixture")
 	}
-	// 第二次出站：system 换成 Degraded 中性句，**原文搬进首条 user**（不再丢弃人格）。
-	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
-		t.Errorf("second body should contain Degraded prompt: %s", bodies[1])
-	}
-	var second map[string]any
-	if err := json.Unmarshal(bodies[1], &second); err != nil {
-		t.Fatalf("second body json: %v", err)
-	}
-	msgs := second["messages"].([]any)
+	msgs := reqBody(t, string(legacy))["messages"].([]any)
 	if got := msgs[0].(map[string]any)["content"]; got != prompt.Degraded {
 		t.Errorf("首条 system 应为 Degraded: %v", got)
 	}
@@ -2301,30 +2286,22 @@ func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
 	}
 }
 
-// TestContentBlockedStickyDegraded 降级后新请求直达 Degraded（不再先撞 400）。
-func TestContentBlockedStickyDegraded(t *testing.T) {
-	var firstCall bool
-	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		if !firstCall {
-			firstCall = true
-			return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
+func TestContentBlockedNoStickyDegraded(t *testing.T) {
+	up, requests := fakeContinueUpstream(t, func(n int) (int, string) {
+		if n == 1 {
+			return 400, `{"code":11128,"msg":"blocked by security policy"}`
 		}
-		return 200, sseOK, true
+		return 200, sseOK
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
 
-	// 首请求触发降级 → 200。
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"x"},{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("first req code=%d", rec.Code)
-	}
-	// Only this system/model key records a confirmed successful rescue.
-	// Exact replay and isolation are asserted in TestRescueLearningReplayAndInvalidation.
-	if len(h.rescue.lookup(rescueKey([]byte(`{"messages":[{"role":"system","content":"x"}]}`), "cn", "glm-5.2", "passthrough", ""), time.Now())) == 0 {
-		t.Fatal("successful rescue should be remembered for this key")
+	for i, want := range []int{400, 200} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"x"},{"role":"user","content":"hi"}]}`)))
+		if rec.Code != want || len(*requests) != i+1 || !strings.Contains((*requests)[i], `"content":"x","role":"system"`) {
+			t.Fatalf("code=%d requests=%v", rec.Code, *requests)
+		}
 	}
 }
 
@@ -2332,11 +2309,9 @@ func TestContentBlockedStickyDegraded(t *testing.T) {
 // （custom 已用自有提示词替换，不应再有 system 来源误报）；仍拦则直接回
 // 400 content_blocked 防火墙文案（不轮转、不暴露账号/上游错误码）。
 func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
-	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
-	})
+	up, requests := fakeContinueUpstream(t, func(int) (int, string) { return 400, `{"code":11128,"msg":"blocked by security policy"}` })
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "custom", PromptText: "SYS"})
+	h := NewHandler(Config{Pool: p, Upstream: up, Policy: livecfg.Prompt, PromptMode: "custom", PromptText: "SYS"})
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
@@ -2364,7 +2339,7 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "gateway_hint") {
 		t.Errorf("content_blocked should carry gateway_hint: %s", rec.Body.String())
 	}
-	if len(h.rescue.entries) != 0 {
+	if len(*requests) != 1 || !strings.Contains((*requests)[0], `"content":"SYS"`) {
 		t.Error("degrade should NOT be active in custom mode")
 	}
 }
@@ -2414,7 +2389,7 @@ func TestCustomModeFingerprintSanitizePreserved(t *testing.T) {
 	up.SanitizeFingerprints.Store(true) // 开启清洗层（与生产一致）
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	const customSys = "我是网关自有提示词"
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "custom", PromptText: customSys})
+	h := NewHandler(Config{Pool: p, Upstream: up, Policy: livecfg.Prompt, PromptMode: "custom", PromptText: customSys})
 
 	// user 消息含 Claude Code 指纹句（PR39 的 fixture 串，逐字精确指纹）。
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{

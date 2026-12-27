@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -61,7 +62,7 @@ func TestRescueMemoryIsolationExpiryCapacity(t *testing.T) {
 	wg.Wait()
 }
 
-func TestRescueLearningReplayAndInvalidation(t *testing.T) {
+func TestRescueNoLearningOrReplay(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprint(stream), func(t *testing.T) {
 			var bodies []string
@@ -93,30 +94,23 @@ func TestRescueLearningReplayAndInvalidation(t *testing.T) {
 				return rec
 			}
 			const system = "RESCUE first sentence. Clean second sentence."
-			if rec := call(system); rec.Code != 200 || len(bodies) != 3 {
-				t.Fatalf("first code=%d calls=%d body=%s", rec.Code, len(bodies), rec.Body)
+			assertBlocked := func() {
+				t.Helper()
+				bodies = nil
+				if rec := call(system); rec.Code != 400 || !strings.Contains(rec.Body.String(), "11128") || len(bodies) != 1 || !strings.Contains(bodies[0], `"content":"`+system+`","role":"system"`) {
+					t.Fatalf("replayed or modified: code=%d requests=%v", rec.Code, bodies)
+				}
 			}
-			learnedBody := bodies[2]
-			bodies = nil
-			if rec := call(system); rec.Code != 200 || len(bodies) != 1 || bodies[0] != learnedBody {
-				t.Fatalf("did not replay exact successful sequence: code=%d calls=%d", rec.Code, len(bodies))
-			}
+			assertBlocked()
+			h.cfg.Policy = livecfg.Prompt
+			assertBlocked()
 			bodies = nil
 			if rec := call("Unrelated single sentence"); rec.Code != 200 || len(bodies) != 1 || !strings.Contains(bodies[0], `"content":"Unrelated single sentence","role":"system"`) {
 				t.Fatalf("unrelated input modified: %v", bodies)
 			}
 			blockAll = true
-			bodies = nil
-			if rec := call(system); rec.Code != 400 || len(bodies) > 3 {
-				t.Fatalf("stale memory code=%d calls=%d", rec.Code, len(bodies))
-			}
-			if len(h.rescue.entries) != 0 {
-				t.Fatal("failed memory retained or upgraded")
-			}
-			bodies = nil
-			if rec := call(system); rec.Code != 400 || len(bodies) != 4 {
-				t.Fatalf("expected all four forms, code=%d calls=%d", rec.Code, len(bodies))
-			}
+			assertBlocked()
+			assertBlocked()
 		})
 	}
 }
@@ -135,10 +129,7 @@ func TestRescueBoundWithAccountFailures(t *testing.T) {
 	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough", MaxRotate: 2})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"system","content":"First sentence. Second sentence."},{"role":"user","content":"hi"}]}`)))
-	if calls != 5 || rec.Code != 503 {
-		t.Fatalf("calls=%d want MaxRotate+3=5; code=%d", calls, rec.Code)
-	}
-	if len(h.rescue.entries) != 0 {
-		t.Fatal("learned unsuccessful rescue")
+	if calls != 1 || rec.Code != 400 || !strings.Contains(rec.Body.String(), "content_blocked") {
+		t.Fatalf("calls=%d want only the original; code=%d", calls, rec.Code)
 	}
 }

@@ -33,8 +33,8 @@ func TestMessagesNamelessToolUseNotOpened(t *testing.T) {
 	if strings.Contains(body, `"name":""`) {
 		t.Fatalf("不应发出 name 为空的块: %s", body)
 	}
-	// 正常收尾不能因此消失（回合仍要终止）。
-	if !strings.Contains(body, `"type":"message_stop"`) {
-		t.Fatalf("缺少 message_stop: %s", body)
+	// 无法派发的调用必须显式报错，不能伪装为正常结束。
+	if strings.Count(body, "event: error\n") != 1 || strings.Contains(body, "event: message_stop") || strings.Contains(body, "event: message_delta") {
+		t.Fatalf("残缺调用应仅以 error 收尾: %s", body)
 	}
 }

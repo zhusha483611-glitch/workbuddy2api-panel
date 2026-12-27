@@ -4,7 +4,7 @@
 // output_config.format=json_schema 映射为 response_format，schema 原样保留并补 name/strict。
 // 服务端工具：web_search 有网关侧执行器（见 searchtool.go，探测→检索→结果注入）；
 // 其余（code_execution / bash_* …）没有执行器，明确拒绝。
-// usage 语义对齐 relaykit：input_tokens 不含缓存读/写（Claude 口径），截断映射 refusal。
+// usage 语义对齐 relaykit：input_tokens 不含缓存读/写（Claude 口径），截断映射 max_tokens。
 package server
 
 import (
@@ -13,10 +13,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/httpauth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -78,15 +81,25 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var peek struct {
-		Stream bool `json:"stream"`
+		Stream   bool  `json:"stream"`
+		Parallel *bool `json:"parallel_tool_calls"`
+		Choice   any   `json:"tool_choice"`
 	}
 	_ = json.Unmarshal(chat, &peek)
 	r2 := r.Clone(r.Context())
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
-	rw := &messagesWriter{ResponseWriter: w, stream: peek.Stream}
+	rw := &messagesWriter{
+		ResponseWriter: w, stream: peek.Stream,
+		noTools: peek.Choice == "none" || len(srv) > 0,
+		serial:  peek.Parallel != nil && !*peek.Parallel,
+	}
 	var augment func([]byte, string) []byte
 	if len(srv) > 0 {
+		if !h.cfg.Policy.Allows(livecfg.HostedSearch) {
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "hosted web_search is not authorized")
+			return
+		}
 		augment = func(body []byte, realm string) []byte {
 			if r.Context().Err() == nil {
 				if augmented, blocks := h.searchAugment(r.Context(), body, realm, srv[0]); augmented != nil {
@@ -229,6 +242,9 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 	}
 	switch tc := obj["tool_choice"].(type) {
 	case string:
+		if tc != "none" && tc != "auto" && tc != "required" {
+			return nil, nil, errors.New("invalid tool_choice")
+		}
 		out["tool_choice"] = tc
 	case map[string]any:
 		c, ok := mapAnthropicToolChoice(tc)
@@ -238,7 +254,7 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 		out["tool_choice"] = c
 		if dis, ok := tc["disable_parallel_tool_use"].(bool); ok {
 			out["parallel_tool_calls"] = !dis
-		} else if tc["disable_parallel_tool_use"] != nil {
+		} else if _, present := tc["disable_parallel_tool_use"]; present {
 			return nil, nil, errors.New("invalid disable_parallel_tool_use")
 		}
 	case nil:
@@ -252,6 +268,21 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 		tools, skipped, srv = anthropicTools(raw)
 		if len(skipped) > 0 || len(tools)+len(srv) != len(raw) {
 			return nil, nil, errors.New("unsupported tool declaration")
+		}
+		if len(srv) > 0 {
+			if len(raw) != 1 {
+				return nil, nil, errors.New("web_search cannot be combined with other tools")
+			}
+			switch out["tool_choice"] {
+			case "none":
+				srv = nil
+			case nil, "auto":
+				if srv[0].MaxUses > webSearchMaxUses {
+					return nil, nil, errors.New("web_search max_uses exceeds supported limit")
+				}
+			default:
+				return nil, nil, errors.New("forced hosted tool choice is unsupported")
+			}
 		}
 		if len(tools) > 0 {
 			out["tools"] = tools
@@ -338,6 +369,11 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 }
 
 func mapAnthropicToolChoice(m map[string]any) (any, bool) {
+	for key := range m {
+		if key != "type" && key != "disable_parallel_tool_use" && !(key == "name" && m["type"] == "tool") {
+			return nil, false
+		}
+	}
 	switch asString(m["type"]) {
 	case "auto":
 		return "auto", true
@@ -363,13 +399,13 @@ func anthropicTools(tools []any) (out []any, skipped []string, srv []serverSearc
 		if !ok {
 			continue
 		}
-		if _, ok := m["function"].(map[string]any); ok {
+		if m["type"] == "function" && m["function"] != nil {
 			out = append(out, m)
 			continue
 		}
-		if _, ok := m["input_schema"]; !ok {
-			if isWebSearchTool(m) {
-				srv = append(srv, serverSearchTool{Name: asString(m["name"]), MaxUses: int(asNum(m["max_uses"]))})
+		if _, ok := m["input_schema"]; !ok || (m["type"] != nil && m["type"] != "custom") {
+			if tool, ok := messagesWebSearch(m); ok {
+				srv = append(srv, tool)
 				continue
 			}
 			if n := toolLabel(m); n != "" {
@@ -377,7 +413,8 @@ func anthropicTools(tools []any) (out []any, skipped []string, srv []serverSearc
 			}
 			continue
 		}
-		fn := map[string]any{"name": asString(m["name"])}
+		name, _ := m["name"].(string)
+		fn := map[string]any{"name": name}
 		if d, ok := m["description"]; ok {
 			fn["description"] = d
 		}
@@ -390,17 +427,27 @@ func anthropicTools(tools []any) (out []any, skipped []string, srv []serverSearc
 	return out, skipped, srv
 }
 
-// isWebSearchTool 官方联网检索服务端工具：type 以 web_search 开头
-// （web_search_20250305 / web_search_20250910 …）或名字恰为 web_search。名字为空时
-// 无法构造 function 声明，一律当不可执行。
-func isWebSearchTool(m map[string]any) bool {
-	if asString(m["name"]) == "" {
-		return false
+// A name alone (or an unknown version) does not authorize server execution.
+func messagesWebSearch(m map[string]any) (serverSearchTool, bool) {
+	var tool serverSearchTool
+	if m["type"] != "web_search_20250305" || m["name"] != webSearchToolName {
+		return tool, false
 	}
-	if t := asString(m["type"]); t != "" {
-		return strings.HasPrefix(t, webSearchToolName)
+	tool.Name = webSearchToolName
+	if v, present := m["max_uses"]; present {
+		switch v.(type) {
+		case json.Number, float64:
+		default:
+			return tool, false
+		}
+		n, err := strconv.Atoi(asString(v))
+		if err != nil || n <= 0 {
+			return tool, false
+		}
+		tool.MaxUses = n
+		return tool, len(m) == 3
 	}
-	return asString(m["name"]) == webSearchToolName
+	return tool, len(m) == 2
 }
 
 func toolLabel(m map[string]any) string {
@@ -519,6 +566,10 @@ func imagePart(m map[string]any) map[string]any {
 }
 
 func chatCompletionToMessage(obj map[string]any) map[string]any {
+	return (&messagesWriter{}).completion(obj)
+}
+
+func (w *messagesWriter) completion(obj map[string]any) map[string]any {
 	id, _ := obj["id"].(string)
 	model, _ := obj["model"].(string)
 	var msg map[string]any
@@ -543,25 +594,25 @@ func chatCompletionToMessage(obj map[string]any) map[string]any {
 		if text != "" {
 			content = append(content, map[string]any{"type": "text", "text": text})
 		}
-		if tcs, ok := msg["tool_calls"].([]any); ok {
+		if anthropicStop(fr) == "tool_use" {
+			tcs, _ := msg["tool_calls"].([]any)
+			if !w.allowCalls(len(tcs)) {
+				return nil
+			}
+			ids := make(map[string]bool)
 			for _, tci := range tcs {
 				tc, _ := tci.(map[string]any)
-				if tc == nil {
-					continue
-				}
 				fn, _ := tc["function"].(map[string]any)
-				name, args := "", any(nil)
-				if fn != nil {
-					name = asString(fn["name"])
-					args = fn["arguments"]
+				id, _ := tc["id"].(string)
+				name, _ := fn["name"].(string)
+				input := parseToolInput(fn["arguments"])
+				if !validMessageCall(ids, id, name, input) || (tc["type"] != nil && tc["type"] != "function") {
+					return nil
 				}
-				content = append(content, map[string]any{
-					"type":  "tool_use",
-					"id":    asString(tc["id"]),
-					"name":  name,
-					"input": parseToolInput(args),
-				})
+				content = append(content, map[string]any{"type": "tool_use", "id": id, "name": name, "input": input})
 			}
+		} else if len(anySlice(msg["tool_calls"])) > 0 && anthropicStop(fr) == "end_turn" {
+			return nil
 		}
 	}
 	return map[string]any{
@@ -583,7 +634,15 @@ func messageText(v any) string {
 	return asContentString(v)
 }
 
-func parseToolInput(v any) any {
+func validMessageCall(ids map[string]bool, id, name string, input map[string]any) bool {
+	if strings.TrimSpace(id) == "" || ids[id] || strings.TrimSpace(name) == "" || input == nil {
+		return false
+	}
+	ids[id] = true
+	return true
+}
+
+func parseToolInput(v any) map[string]any {
 	switch t := v.(type) {
 	case nil:
 		return map[string]any{}
@@ -593,16 +652,15 @@ func parseToolInput(v any) any {
 		if t == "" {
 			return map[string]any{}
 		}
-		var parsed any
-		if json.Unmarshal([]byte(t), &parsed) != nil || parsed == nil {
-			return map[string]any{"raw": t}
+		var parsed map[string]any
+		dec := json.NewDecoder(strings.NewReader(t))
+		dec.UseNumber()
+		if dec.Decode(&parsed) != nil || strings.TrimSpace(t[dec.InputOffset():]) != "" {
+			return nil
 		}
-		if _, ok := parsed.(map[string]any); ok {
-			return parsed
-		}
-		return map[string]any{"value": parsed}
+		return parsed
 	default:
-		return map[string]any{"value": t}
+		return nil
 	}
 }
 
@@ -707,11 +765,12 @@ func anthropicErrorBody(status int, obj map[string]any) []byte {
 
 type messagesWriter struct {
 	http.ResponseWriter
-	stream  bool
-	status  int
-	hdrSent bool
-	rest    []byte
-	body    []byte
+	stream          bool
+	noTools, serial bool
+	status          int
+	hdrSent         bool
+	rest            []byte
+	body            []byte
 	// prelude 服务端工具块（server_tool_use / web_search_tool_result，见 searchtool.go）：
 	// 只能在 message_start 之后、正文之前落地，且占用正文之前的内容块下标。
 	prelude []any
@@ -734,11 +793,8 @@ type anthState struct {
 }
 
 type anthTool struct {
-	idx            int
-	block          int
-	id, name       string
-	args           strings.Builder // name 到达前先到的参数片段（与 responses 同口径）
-	opened, closed bool
+	id, name string
+	args     []string
 }
 
 func (w *messagesWriter) Header() http.Header { return w.ResponseWriter.Header() }
@@ -774,7 +830,11 @@ func (w *messagesWriter) Write(p []byte) (int, error) {
 func (w *messagesWriter) finish() {
 	if w.stream {
 		if strings.Contains(w.Header().Get("Content-Type"), "event-stream") || w.hdrSent {
-			if w.x.started && !w.x.done && !w.x.failed {
+			if !w.x.done {
+				if w.x.stop == "" {
+					_ = w.emitError("missing upstream terminal", "api_error")
+					return
+				}
 				_ = w.closeAndStop()
 			}
 			return
@@ -806,7 +866,11 @@ func (w *messagesWriter) flushJSON() {
 		_, _ = w.ResponseWriter.Write(anthropicErrorBody(status, obj))
 		return
 	}
-	msg := chatCompletionToMessage(obj)
+	msg := w.completion(obj)
+	if msg == nil {
+		writeAnthropicError(w.ResponseWriter, http.StatusBadGateway, "api_error", "invalid upstream tool calls")
+		return
+	}
 	if len(w.prelude) > 0 {
 		if c, ok := msg["content"].([]any); ok {
 			msg["content"] = append(append([]any{}, w.prelude...), c...)
@@ -822,6 +886,8 @@ func (w *messagesWriter) flushJSON() {
 	w.ResponseWriter.WriteHeader(status)
 	_, _ = w.ResponseWriter.Write(raw)
 }
+
+func (w *messagesWriter) allowCalls(n int) bool { return !w.noTools && n > 0 && (!w.serial || n == 1) }
 
 func (w *messagesWriter) emitJSONError() error {
 	var obj map[string]any
@@ -852,7 +918,7 @@ func (w *messagesWriter) handleFrame(frame string) error {
 	}
 	var obj map[string]any
 	if json.Unmarshal([]byte(payload), &obj) != nil {
-		return nil
+		return w.emitError("invalid upstream frame", "api_error")
 	}
 	if errObj, ok := obj["error"]; ok {
 		msg := "upstream error"
@@ -910,7 +976,7 @@ func (w *messagesWriter) handleChunk(obj map[string]any) error {
 	}
 	// message 是整条下发，优先认；认过之后同请求的 delta 不再重复拼
 	// （与 sse.go 的 gotAnyContent latch 同一口径）。
-	if msg, ok := c["message"].(map[string]any); ok && !w.x.fed {
+	if msg, ok := c["message"].(map[string]any); ok && !w.x.fed && !w.x.full {
 		w.x.full = true
 		if err := emitFields(msg); err != nil {
 			return err
@@ -923,6 +989,9 @@ func (w *messagesWriter) handleChunk(obj map[string]any) error {
 		}
 	}
 	if fr, ok := c["finish_reason"].(string); ok && fr != "" {
+		if w.x.stop != "" && w.x.stop != fr {
+			return w.emitError("conflicting upstream terminals", "api_error")
+		}
 		w.x.stop = fr
 	}
 	return nil
@@ -1045,101 +1114,104 @@ func (w *messagesWriter) ensureText() error {
 }
 
 func (w *messagesWriter) onTools(tcs []any) error {
+	if w.x.stop != "" {
+		return w.emitError("tool fragment after terminal", "api_error")
+	}
 	if w.x.tools == nil {
 		w.x.tools = map[int]*anthTool{}
 	}
-	for _, tci := range tcs {
+	w.x.fed = true
+	for i, tci := range tcs {
 		tc, _ := tci.(map[string]any)
-		if tc == nil {
-			continue
+		if tc == nil || (tc["type"] != nil && tc["type"] != "function") {
+			return w.emitError("invalid tool fragment", "api_error")
 		}
-		idx := 0
-		if v, ok := tc["index"].(float64); ok {
+		idx := i
+		if raw, present := tc["index"]; present {
+			v, ok := raw.(float64)
+			if !ok || int(v) < 0 || float64(int(v)) != v {
+				return w.emitError("invalid tool index", "api_error")
+			}
 			idx = int(v)
 		}
 		acc, ok := w.x.tools[idx]
 		if !ok {
-			acc = &anthTool{idx: idx}
+			acc = &anthTool{}
 			w.x.tools[idx] = acc
 			w.x.toolOrder = append(w.x.toolOrder, idx)
 		}
-		if id := asString(tc["id"]); id != "" {
+		fn, _ := tc["function"].(map[string]any)
+		id, _ := tc["id"].(string)
+		name, _ := fn["name"].(string)
+		args, ok := fn["arguments"].(string)
+		if (!ok && fn["arguments"] != nil) || (id != "" && acc.id != "" && id != acc.id) || (name != "" && acc.name != "" && name != acc.name) {
+			return w.emitError("invalid tool fragment", "api_error")
+		}
+		if id != "" {
 			acc.id = id
 		}
-		fn, _ := tc["function"].(map[string]any)
-		args := ""
-		if fn != nil {
-			if n := asString(fn["name"]); n != "" {
-				acc.name = n
-			}
-			args = asString(fn["arguments"])
-		}
 		if args != "" {
-			acc.args.WriteString(args)
+			acc.args = append(acc.args, args)
 		}
-		// 无名调用不是合法 tool_use：块一旦开出，content_block_start 里的 name:"" 就
-		// 定死了，客户端拿到也派发不了。等 name 到达再开块（responses 侧对无名调用
-		// 同样直接丢弃）。注释见其 closeOpenItems 的同名守卫。
-		// 开块时把 name 到达前已攒下的参数整段补发，否则前面片段永久丢失（与 responses 同）。
-		if !acc.opened && acc.name != "" && (acc.id != "" || acc.args.Len() > 0) {
-			if err := w.openTool(acc); err != nil {
-				return err
-			}
-			if acc.args.Len() > 0 {
-				if err := w.emit("content_block_delta", map[string]any{
-					"index": acc.block,
-					"delta": map[string]any{"type": "input_json_delta", "partial_json": acc.args.String()},
-				}); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if args != "" && acc.opened {
-			if err := w.emit("content_block_delta", map[string]any{
-				"index": acc.block,
-				"delta": map[string]any{"type": "input_json_delta", "partial_json": args},
-			}); err != nil {
-				return err
+		if name != "" && acc.name == "" {
+			acc.name = name
+			if len(acc.args) > 1 {
+				acc.args = []string{strings.Join(acc.args, "")}
 			}
 		}
 	}
 	return nil
 }
 
-func (w *messagesWriter) openTool(acc *anthTool) error {
-	if acc.opened {
-		return nil
+// Validate the entire batch before opening even the first executable block.
+func (w *messagesWriter) validTools() bool {
+	if !w.allowCalls(len(w.x.tools)) {
+		return false
 	}
-	if err := w.closeThinking(); err != nil {
-		return err
+	ids := make(map[string]bool)
+	for _, idx := range w.x.toolOrder {
+		acc := w.x.tools[idx]
+		if !validMessageCall(ids, acc.id, acc.name, parseToolInput(strings.Join(acc.args, ""))) {
+			return false
+		}
 	}
-	if w.x.textOpen {
-		if err := w.emit("content_block_stop", map[string]any{"index": w.x.textIdx}); err != nil {
+	return true
+}
+
+func (w *messagesWriter) emitTools() error {
+	slices.Sort(w.x.toolOrder)
+	for _, idx := range w.x.toolOrder {
+		acc := w.x.tools[idx]
+		block := w.x.next
+		w.x.next++
+		if err := w.emit("content_block_start", map[string]any{
+			"index":         block,
+			"content_block": map[string]any{"type": "tool_use", "id": acc.id, "name": acc.name, "input": map[string]any{}},
+		}); err != nil {
 			return err
 		}
-		w.x.textOpen = false
+		for _, args := range acc.args {
+			if err := w.emit("content_block_delta", map[string]any{
+				"index": block,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": args},
+			}); err != nil {
+				return err
+			}
+		}
+		if err := w.emit("content_block_stop", map[string]any{"index": block}); err != nil {
+			return err
+		}
 	}
-	acc.opened = true
-	acc.block = w.x.next
-	w.x.next++
-	if acc.id == "" {
-		acc.id = "toolu_" + asString(acc.idx)
-	}
-	return w.emit("content_block_start", map[string]any{
-		"index": acc.block,
-		"content_block": map[string]any{
-			"type":  "tool_use",
-			"id":    acc.id,
-			"name":  acc.name,
-			"input": map[string]any{},
-		},
-	})
+	return nil
 }
 
 func (w *messagesWriter) closeAndStop() error {
 	if w.x.done || w.x.failed {
 		return nil
+	}
+	stop := anthropicStop(w.x.stop)
+	if (stop == "tool_use" && !w.validTools()) || (stop == "end_turn" && len(w.x.tools) > 0) {
+		return w.emitError("invalid upstream tool calls", "api_error")
 	}
 	w.x.done = true
 	if !w.x.started {
@@ -1165,35 +1237,13 @@ func (w *messagesWriter) closeAndStop() error {
 		}
 		w.x.textOpen = false
 	}
-	for _, idx := range w.x.toolOrder {
-		acc := w.x.tools[idx]
-		if acc.name == "" {
-			// 名字始终没到：不是合法 tool_use，连块都不开（与 responses 侧
-			// closeOpenItems 的同名守卫一致）。
-			continue
-		}
-		if !acc.opened {
-			if err := w.openTool(acc); err != nil {
-				return err
-			}
-			if acc.args.Len() > 0 {
-				if err := w.emit("content_block_delta", map[string]any{
-					"index": acc.block,
-					"delta": map[string]any{"type": "input_json_delta", "partial_json": acc.args.String()},
-				}); err != nil {
-					return err
-				}
-			}
-		}
-		if !acc.closed {
-			if err := w.emit("content_block_stop", map[string]any{"index": acc.block}); err != nil {
-				return err
-			}
-			acc.closed = true
+	if stop == "tool_use" {
+		if err := w.emitTools(); err != nil {
+			return err
 		}
 	}
 	if err := w.emit("message_delta", map[string]any{
-		"delta": map[string]any{"stop_reason": anthropicStop(w.x.stop), "stop_sequence": nil},
+		"delta": map[string]any{"stop_reason": stop, "stop_sequence": nil},
 		"usage": anthropicUsage(w.x.usage),
 	}); err != nil {
 		return err

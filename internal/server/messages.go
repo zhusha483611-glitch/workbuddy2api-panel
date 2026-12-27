@@ -71,17 +71,14 @@ func (h *Handler) withDualAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
-	rw := &messagesWriter{ResponseWriter: w}
-	defer rw.delivery.record(r)
-	errWire := protocolJSONWriter{w, &rw.delivery, "error"}
 	body, berr := h.readBody(w, r)
 	if berr != nil {
-		h.writeBodyError(errWire, berr, true)
+		h.writeBodyError(w, berr, true)
 		return
 	}
 	chat, srv, err := messagesToChat(body)
 	if err != nil {
-		writeAnthropicError(errWire, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 	var peek struct {
@@ -93,13 +90,15 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 	r2 := r.Clone(r.Context())
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
-	rw.stream = peek.Stream
-	rw.noTools = peek.Choice == "none" || len(srv) > 0
-	rw.serial = peek.Parallel != nil && !*peek.Parallel
+	rw := &messagesWriter{
+		ResponseWriter: w, stream: peek.Stream,
+		noTools: peek.Choice == "none" || len(srv) > 0,
+		serial:  peek.Parallel != nil && !*peek.Parallel,
+	}
 	var augment hostedAugment
 	if len(srv) > 0 {
 		if !chatBehavior(r.Context()).Policy.Allows(livecfg.HostedSearch) {
-			writeAnthropicError(errWire, http.StatusBadRequest, "invalid_request_error", "hosted web_search is not authorized")
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "hosted web_search is not authorized")
 			return
 		}
 		augment = func(ctx context.Context, body []byte, realm string) (hostedResult, error) {
@@ -108,6 +107,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 			return result, err
 		}
 	}
+	defer rw.delivery.record(r)
 	h.serveChat(rw, r2, augment)
 	if r.Context().Err() != nil && !rw.hdrSent {
 		w.WriteHeader(499)
@@ -1311,6 +1311,5 @@ func (w *messagesWriter) emit(event string, payload map[string]any) error {
 	} else if n != len(frame) {
 		return io.ErrShortWrite
 	}
-	w.Flush()
-	return nil
+	return flushProtocol(w.ResponseWriter)
 }

@@ -43,18 +43,21 @@ func (h *Handler) responsesWebsocketUnsupported(w http.ResponseWriter, r *http.R
 type protocolDelivery struct{ finish string }
 
 func (d *protocolDelivery) record(r *http.Request) {
-	tr := requestTraceFrom(r)
-	if tr == nil {
-		return
+	if tr := requestTraceFrom(r); tr != nil {
+		tr.stat.setReturnedFinish(d.finish)
 	}
-	if tr.stat == nil {
-		if d.finish == "" {
-			return
-		}
-		// Protocol rejection before serveChat: no model, usage or attempts.
-		tr.stat = &chatStat{think: -1, toks: -1}
+}
+
+func flushProtocol(w http.ResponseWriter) error {
+	// The logging observer's Flush masks the underlying FlushError.
+	if obs, ok := w.(*responseObserver); ok {
+		w = obs.Unwrap()
 	}
-	tr.stat.setReturnedFinish(d.finish)
+	err := http.NewResponseController(w).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil // Preserve writers without streaming support.
+	}
+	return err
 }
 
 // Shared write*Error helpers discard Write errors, so observe the JSON write itself.
@@ -73,37 +76,34 @@ func (w protocolJSONWriter) Write(p []byte) (int, error) {
 }
 
 func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
-	rw := &responsesWriter{ResponseWriter: w}
-	defer rw.delivery.record(r)
-	errWire := protocolJSONWriter{w, &rw.delivery, "failed"}
 	body, berr := h.readBody(w, r)
 	if berr != nil {
-		h.writeBodyError(errWire, berr, false)
+		h.writeBodyError(w, berr, false)
 		return
 	}
 	// store / previous_response_id 在转 Chat 之前处理：链式请求要把历史展开进 input，
 	// 否则 responsesToChat 会把 previous_response_id 丢掉，模型只看到最后一轮。
 	st, serr := parseResponsesState(body)
 	if serr != nil {
-		writeOpenAIError(errWire, http.StatusBadRequest, "invalid_request", serr.Error())
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", serr.Error())
 		return
 	}
 	if st.prevID != "" {
 		expanded, xerr := h.expandPreviousResponse(st, body)
 		if xerr != nil {
-			writeResponsesStateError(errWire, xerr)
+			writeResponsesStateError(w, xerr)
 			return
 		}
 		body = expanded
 	}
 	chat, meta, srv, err := responsesToChat(body)
 	if err != nil {
-		writeOpenAIError(errWire, http.StatusBadRequest, "invalid_request", err.Error())
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 	policy := chatBehavior(r.Context()).Policy
 	if len(srv) > 0 && !policy.Allows(livecfg.HostedSearch) || meta.imageTool && !policy.Allows(livecfg.HostedImage) {
-		writeOpenAIError(errWire, 400, "invalid_request", "hosted tool is not authorized")
+		writeOpenAIError(w, 400, "invalid_request", "hosted tool is not authorized")
 		return
 	}
 	// stream 标志在增强前后不变（增强只追加 messages），先建回程写入器：下面的积分闸
@@ -112,8 +112,9 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		Stream bool `json:"stream"`
 	}
 	_ = json.Unmarshal(chat, &peek)
-	rw.stream, rw.meta, rw.state, rw.store = peek.Stream, meta, st, h.respStore
-	rw.allowReasoningOnly = bodyDeclaresUserDeliveryTool(chat)
+	rw := &responsesWriter{ResponseWriter: w, stream: peek.Stream, meta: meta, state: st, store: h.respStore,
+		allowReasoningOnly: bodyDeclaresUserDeliveryTool(chat)}
+	defer rw.delivery.record(r)
 	defer rw.finish()
 	ctx := r.Context()
 	// 有状态请求先登记在途档案：cancel 要在上游第一个 chunk 到达前就生效（此时还没有
@@ -2366,8 +2367,7 @@ func (w *responsesWriter) emitRaw(s string) error {
 	if _, err := io.WriteString(w.ResponseWriter, s); err != nil {
 		return err
 	}
-	w.Flush()
-	return nil
+	return flushProtocol(w.ResponseWriter)
 }
 
 func (w *responsesWriter) emit(typ string, payload map[string]any) error {
@@ -2399,8 +2399,7 @@ func (w *responsesWriter) emit(typ string, payload map[string]any) error {
 	} else if n != len(frame) {
 		return io.ErrShortWrite
 	}
-	w.Flush()
-	return nil
+	return flushProtocol(w.ResponseWriter)
 }
 
 // ─────────────────────── Responses 有状态：存储与请求态解析 ───────────────────────

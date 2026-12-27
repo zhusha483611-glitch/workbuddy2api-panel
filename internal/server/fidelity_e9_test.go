@@ -20,7 +20,7 @@ func TestE9ReturnedFinish(t *testing.T) {
 				{"error", `data: {"error":{"message":"failed"}}` + "\n\n", "failed", "error"},
 				{"reasoning", sseReasoningOnly, "failed", "end_turn"},
 				{"hosted", webSearchCallStream(), "completed", "end_turn"},
-				{"early", "", "failed", "error"},
+				{"early", "", "", ""},
 			} {
 				t.Run(strings.TrimPrefix(path, "/v1/")+"/"+mode+"/"+tc.name, func(t *testing.T) {
 					frames := tc.frames
@@ -61,20 +61,61 @@ func TestE9ReturnedFinish(t *testing.T) {
 					}
 					if want == "error" || want == "failed" {
 						marker = `"error":`
-						if mode != "sync" && tc.name != "early" {
+						if mode != "sync" {
 							marker = "event: error\n"
 							if want == "failed" {
 								marker = "event: response.failed\n"
 							}
 						}
 					}
-					if !strings.Contains(wire, marker) || (tc.name == "hosted" && len(f.searchQ) != 1) || (tc.name == "early" && f.chatCalls != 0) {
+					if tc.name == "early" {
+						marker = `"error":`
+						if w.Code != http.StatusBadRequest || f.chatCalls != 0 || tr.stat != nil {
+							t.Errorf("rejected request: status=%d calls=%d stat=%v", w.Code, f.chatCalls, tr.stat != nil)
+						}
+					}
+					if !strings.Contains(wire, marker) || (tc.name == "hosted" && len(f.searchQ) != 1) {
 						t.Fatalf("unexpected delivery %d: %s", w.Code, wire)
 					}
 					if got := tr.event(w.Code).Fidelity.ReturnedFinish; got != want {
 						t.Fatalf("returned %q want %q", got, want)
 					}
 				})
+			}
+		}
+	}
+}
+
+type e9FlushFailure struct {
+	*httptest.ResponseRecorder
+	terminal string
+	failed   bool
+}
+
+func (w *e9FlushFailure) FlushError() error {
+	if strings.Contains(w.Body.String(), w.terminal) {
+		w.failed = true
+		return io.ErrClosedPipe
+	}
+	w.Flush()
+	return nil
+}
+
+func TestE9TerminalFlushError(t *testing.T) {
+	for path, terminal := range map[string]string{"/v1/responses": "event: response.completed", "/v1/messages": "event: message_stop"} {
+		for _, pseudo := range []bool{false, true} {
+			h, _ := fidelityHandler(t, true, sseOK)
+			h.cfg.PseudoStream = pseudo
+			body := messagesBodyWithTools(msgClient)
+			if path == "/v1/responses" {
+				body = `{"model":"glm-5.2","input":"hi","stream":true}`
+			}
+			w := &e9FlushFailure{ResponseRecorder: httptest.NewRecorder(), terminal: terminal}
+			tr := &requestTrace{path: path}
+			r := httptest.NewRequest("POST", path, strings.NewReader(body))
+			h.ServeHTTP(&responseObserver{ResponseWriter: w}, r.WithContext(context.WithValue(r.Context(), requestTraceKey{}, tr)))
+			if got := tr.event(w.Code).Fidelity.ReturnedFinish; !w.failed || tr.stat == nil || got != "" {
+				t.Errorf("%s pseudo=%v flush failed=%v finish=%q", path, pseudo, w.failed, got)
 			}
 		}
 	}

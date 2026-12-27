@@ -1962,9 +1962,9 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	if prepErr != nil {
 		return nil, http.StatusBadRequest, []byte(prepErr.Error()), errors.Join(prepErr, &Error{Kind: ErrBadParams, Status: http.StatusBadRequest, Msg: prepErr.Error()})
 	}
+	prep := max(time.Since(prepStart), time.Nanosecond)
 	if timing != nil {
-		// Zero means unmeasured; coarse clocks can report zero for completed work.
-		timing.Prep += max(time.Since(prepStart), time.Nanosecond)
+		timing.Prep += prep
 		timing.RequestedEffort = requested // 客户端原始档位（未携带 → 空）
 		timing.Effort = effort             // 生效档位（可能被降级；空 = 未参与降级）
 	}
@@ -2008,7 +2008,11 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			hdrFired.Store(true)
 			cancel()
 		})
-		resp, err := c.do(req, a, true)
+		var observe func(ChatTiming)
+		if meta.Behavior != nil {
+			observe = meta.Behavior.Observe
+		}
+		resp, err := c.dispatchChat(req, a, observe, ChatTiming{Prep: prep, RequestedEffort: requested, Effort: effort})
 		// 先停表再判：Do 返回与 Stop 之间定时器可能刚好触发，此时 body 已被 cancel，
 		// 即使拿到了「成功」响应也不能交给下游（会得到一条立即断掉的流）。
 		if !hdrTimer.Stop() && hdrFired.Load() {

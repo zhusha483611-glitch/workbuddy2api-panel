@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/debugcap"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -62,6 +64,10 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if len(srv) > 0 && !h.cfg.Policy.Allows(livecfg.HostedSearch) || meta.imageTool && !chatBehavior(r.Context()).Policy.Allows(livecfg.HostedImage) {
+		writeOpenAIError(w, 400, "invalid_request", "hosted tool is not authorized")
+		return
+	}
 	// stream 标志在增强前后不变（增强只追加 messages），先建回程写入器：下面的积分闸
 	// 要和 chatCompletions 里的拒绝走同一条回程（流式请求的拒绝也折成 response.failed）。
 	var peek struct {
@@ -89,18 +95,37 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	var augment func([]byte, string) []byte
 	if len(srv) > 0 || meta.imageTool {
 		augment = func(body []byte, realm string) []byte {
-			if len(srv) > 0 && ctx.Err() == nil {
-				if augmented, _ := h.searchAugment(ctx, body, realm, srv[0]); augmented != nil {
-					body = augmented
-				}
-			}
-			if meta.imageTool && ctx.Err() == nil {
-				if augmented, items := h.imageAugment(ctx, body, realm); augmented != nil {
-					body, meta.preItems = augmented, items
-				}
+			var augmented []byte
+			var items []any
+			if len(srv) > 0 {
+				augmented, items = h.searchAugment(ctx, body, realm, srv[0])
+			} else {
+				augmented, items = h.imageAugment(ctx, body, realm)
 			}
 			if ctx.Err() != nil {
 				rw.abort(499)
+				return []byte{}
+			}
+			if augmented != nil {
+				if len(augmented) == 0 {
+					return augmented
+				}
+				if st.enabled {
+					// Only the actual assistant/tool suffix is replayable. Public receipt items are inert.
+					var before, after struct {
+						Messages []json.RawMessage `json:"messages"`
+					}
+					if json.Unmarshal(body, &before) != nil || json.Unmarshal(augmented, &after) != nil || len(after.Messages) <= len(before.Messages) {
+						return []byte{}
+					}
+					for _, raw := range after.Messages[len(before.Messages):] {
+						meta.hostedHistory = append(meta.hostedHistory, raw)
+					}
+				}
+				body, meta.preItems = augmented, items
+				if len(srv) > 0 {
+					meta.preItems = responsesSearchItems(items)
+				}
 			}
 			return body
 		}
@@ -115,13 +140,46 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	h.serveChat(rw, r2, augment)
 }
 
+func responsesSearchItems(blocks []any) []any {
+	var items []any
+	for i := 0; i+1 < len(blocks); i += 2 {
+		call := blocks[i].(map[string]any)
+		result := blocks[i+1].(map[string]any)
+		query := call["input"].(map[string]any)["query"]
+		action := map[string]any{"type": "search", "query": query}
+		status := "failed"
+		if hits, ok := result["content"].([]any); ok {
+			status = "completed"
+			sources := make([]any, 0, len(hits))
+			for _, hit := range hits {
+				sources = append(sources, map[string]any{"type": "url", "url": hit.(map[string]any)["url"]})
+			}
+			action["sources"] = sources
+		}
+		items = append(items, map[string]any{"type": "web_search_call", "id": call["id"], "status": status, "action": action})
+	}
+	return items
+}
+
+func decodeResponsesRequest(src []byte, obj *map[string]any) error {
+	dec := json.NewDecoder(bytes.NewReader(src))
+	dec.UseNumber()
+	if err := dec.Decode(obj); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("invalid trailing JSON")
+	}
+	return nil
+}
+
 func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, error) {
 	var obj map[string]any
-	if err := json.Unmarshal(src, &obj); err != nil {
+	if err := decodeResponsesRequest(src, &obj); err != nil {
 		return nil, nil, nil, err
 	}
 	out := map[string]any{}
-	meta := &responsesMeta{}
+	meta := &responsesMeta{names: make(map[[2]string]string), forbidden: toolsForbidden(obj["tool_choice"])}
 	for _, k := range []string{
 		"model", "stream", "tool_choice", "max_tokens", "max_output_tokens",
 		"max_completion_tokens", "temperature", "top_p", "user", "n", "stop",
@@ -175,22 +233,85 @@ func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, er
 	var srv []serverSearchTool
 	if tools, ok := obj["tools"].([]any); ok {
 		chatTools, custom, nsMap, alias := convertTools(tools)
+		if chatTools == nil {
+			return nil, nil, nil, errors.New("invalid tool or namespace")
+		}
 		// 托管 web_search / image_generation 由网关执行，不进上游 tools（见 splitHostedTools）。
 		var image bool
 		chatTools, srv, image = splitHostedTools(chatTools)
+		if len(srv) > 0 || image {
+			if len(tools) != 1 || len(chatTools) > 0 || obj["functions"] != nil || obj["function_call"] != nil {
+				return nil, nil, nil, errors.New("hosted tools cannot be combined")
+			}
+			tool := tools[0].(map[string]any)
+			switch tool["type"] {
+			case webSearchToolName, "web_search_preview", imageToolName:
+			default:
+				return nil, nil, nil, errors.New("unsupported hosted tool")
+			}
+			for key, v := range tool {
+				if key == "type" {
+					continue
+				}
+				n, err := strconv.Atoi(asString(v))
+				_, num := v.(json.Number)
+				if key != "max_uses" || image || !num || err != nil || n <= 0 || (n > webSearchMaxUses && !meta.forbidden) {
+					return nil, nil, nil, errors.New("unsupported hosted tool option")
+				}
+				srv[0].MaxUses = n
+			}
+			if obj["max_tool_calls"] != nil {
+				return nil, nil, nil, errors.New("unsupported hosted max_tool_calls")
+			}
+			if meta.forbidden {
+				srv = nil
+				image = false
+			} else if choice := obj["tool_choice"]; choice != nil && choice != "auto" {
+				c, _ := choice.(map[string]any)
+				if len(c) != 1 || c["type"] != "auto" {
+					return nil, nil, nil, errors.New("hosted tool requires automatic selection")
+				}
+				out["tool_choice"] = "auto"
+			}
+		}
 		meta.imageTool = image
 		if len(chatTools) > 0 {
 			out["tools"] = chatTools
 		}
 		meta.customTools, meta.nsMap, meta.alias = custom, nsMap, alias
 		meta.toolsDeclared = len(chatTools)
-	}
-	if _, ok := out["tool_choice"]; ok {
-		meta.toolChoiceSet = true
+		for _, raw := range chatTools {
+			t, _ := raw.(map[string]any)
+			fn, _ := t["function"].(map[string]any)
+			flat, _ := fn["name"].(string)
+			orig := alias[flat]
+			if orig == "" {
+				orig = flat
+			}
+			key := [2]string{orig, nsMap[flat]}
+			if t["type"] != "function" || flat == "" || meta.names[key] != "" {
+				return nil, nil, nil, errors.New("unsupported or duplicate tool")
+			}
+			meta.names[key] = flat
+		}
+	} else if obj["tools"] != nil {
+		return nil, nil, nil, errors.New("tools must be an array")
 	}
 	// tool_choice 也要与出站工具名对齐：重名改名过的工具，客户端仍按原名点名。
 	if v, ok := out["tool_choice"]; ok {
+		meta.toolChoiceSet = true
 		out["tool_choice"] = meta.flatToolChoice(v)
+		if v != nil && out["tool_choice"] == nil {
+			return nil, nil, nil, errors.New("invalid or ambiguous tool_choice")
+		}
+		switch c := out["tool_choice"].(type) {
+		case string:
+			if c != "auto" && c != "required" && !meta.forbidden {
+				meta.selected = c
+			}
+		case map[string]any:
+			meta.selected, _ = c["name"].(string)
+		}
 	}
 	msgs := []any{}
 	if inst, ok := obj["instructions"].(string); ok && inst != "" {
@@ -258,8 +379,12 @@ func splitHostedTools(tools []any) ([]any, []serverSearchTool, bool) {
 //   - nsMap：扁平工具名 -> namespace（新版 Codex App 用 namespace 声明 MCP/插件工具组）。
 //     客户端是按 (name, namespace) 二元组派发执行器的，回程必须补回 namespace。
 type responsesMeta struct {
-	customTools map[string]bool
-	nsMap       map[string]string
+	names         map[[2]string]string // (client name, namespace) -> wire name
+	hostedHistory []any
+	forbidden     bool
+	selected      string
+	customTools   map[string]bool
+	nsMap         map[string]string
 	// imageTool 客户端声明了托管 image_generation：回程要补 image_generation_call 输出项。
 	imageTool bool
 	// preItems 网关侧已执行完的托管工具产出（image_generation_call），按序排在 output 最前。
@@ -279,25 +404,16 @@ func (m *responsesMeta) isCustom(name string) bool { return m != nil && m.custom
 
 // flatName 反向映射：客户端原名 -> 出站扁平名（没改名过就原样返回）。
 // 重名改名过的工具，原名不唯一（顶层 read_file 与 codex_app.read_file 都叫 read_file），
-// 用 namespace 消歧；没有 ns 时按名字排序取第一个，保证同输入同结果。
+// 顶层也是独立命名空间，不得回退到其他同名工具。
 func (m *responsesMeta) flatName(orig, ns string) string {
-	if m == nil || len(m.alias) == 0 {
+	if m == nil {
 		return orig
 	}
-	best := ""
-	for flat, o := range m.alias {
-		if o != orig {
-			continue
-		}
-		if ns != "" && m.nsMap[flat] == ns {
-			return flat
-		}
-		if best == "" || flat < best {
-			best = flat
-		}
+	if flat := m.names[[2]string{orig, ns}]; flat != "" {
+		return flat
 	}
-	if best != "" {
-		return best
+	if ns != "" || m.nsMap[orig] != "" || m.alias[orig] != "" {
+		return ""
 	}
 	return orig
 }
@@ -308,32 +424,11 @@ func (m *responsesMeta) fixupItem(item map[string]any) {
 	if m == nil || item == nil {
 		return
 	}
-	name := asString(item["name"])
-	ns := asString(item["namespace"])
-	flat := name
-	// 模型可能按 ns::name / ns__name 回名：先剥出裸名，namespace 取映射值或前缀。
-	if i := strings.Index(name, "::"); i > 0 {
-		head, tail := name[:i], name[i+2:]
-		if mapped, ok := m.nsMap[tail]; ok {
-			flat, ns = tail, mapped
-		} else {
-			flat, ns = tail, head
-		}
-	} else {
-		// ns + "__" + name：精确比对，避免 namespace 自身含 __ 时切错。
-		for tool, tns := range m.nsMap {
-			if name == tns+nsSep+tool {
-				flat, ns = tool, tns
-				break
-			}
-		}
-	}
+	flat := m.wireName(asString(item["name"]))
 	if flat == "" {
 		return
 	}
-	if ns == "" {
-		ns = m.nsMap[flat]
-	}
+	ns := m.nsMap[flat]
 	if orig, ok := m.alias[flat]; ok {
 		flat = orig // 重名改名过的：还原客户端原名
 	}
@@ -344,14 +439,29 @@ func (m *responsesMeta) fixupItem(item map[string]any) {
 	}
 }
 
+// Exact declared names take priority over prefixed spellings. Never guess across namespaces.
+func (m *responsesMeta) wireName(name string) string {
+	if m == nil || m.names[[2]string{name, ""}] == name || m.nsMap[name] != "" || m.alias[name] != "" {
+		return name
+	}
+	match := ""
+	for flat, ns := range m.nsMap {
+		if name == ns+"::"+flat || name == ns+"__"+flat {
+			if match != "" {
+				return name
+			}
+			match = flat
+		}
+	}
+	if match != "" {
+		return match
+	}
+	return name
+}
+
 const (
-	// nsSep 模型把 namespace 拼进函数名时用的分隔符（如 codex_app__list_threads）。
-	nsSep = "__"
 	// namespaceMaxDepth namespace 嵌套展开上限（防深嵌套）。
 	namespaceMaxDepth = 4
-	// customToolHint 追加进 custom 工具描述：告诉模型把原始载荷整段放进 input。
-	customToolHint = "This is a freeform tool: put the complete raw payload, verbatim, " +
-		"into the `input` string parameter. Do not wrap it in extra JSON."
 )
 
 // expandNamespaceTools 把 namespace 工具组展开成扁平 function 列表。
@@ -380,13 +490,12 @@ func expandNamespaceTools(tools []any) ([]any, map[string]string, map[string]str
 		}
 	}
 
+	invalid := false
 	var collect func(entry any, depth int, ns string)
 	collect = func(entry any, depth int, ns string) {
-		if depth > namespaceMaxDepth {
-			return
-		}
 		item, ok := entry.(map[string]any)
-		if !ok {
+		if !ok || depth > namespaceMaxDepth || invalid {
+			invalid = true
 			return
 		}
 		etype := strings.ToLower(asString(item["type"]))
@@ -398,13 +507,18 @@ func expandNamespaceTools(tools []any) ([]any, map[string]string, map[string]str
 			if subs == nil {
 				subs, _ = item["functions"].([]any)
 			}
-			childNS := asString(item["name"])
-			if childNS == "" {
-				childNS = ns
+			childNS, _ := item["name"].(string)
+			if childNS == "" || len(subs) == 0 {
+				invalid = true
+				return
 			}
 			for _, sub := range subs {
 				collect(sub, depth+1, childNS)
 			}
+			return
+		}
+		if ns != "" && etype != "" && etype != "function" && etype != "custom" {
+			invalid = true
 			return
 		}
 		if ns != "" && (etype == "" || etype == "function") {
@@ -415,9 +529,13 @@ func expandNamespaceTools(tools []any) ([]any, map[string]string, map[string]str
 					"description": item["description"],
 					"parameters":  firstNonNil(item["parameters"], item["input_schema"]),
 				}
+				if strict, ok := item["strict"]; ok {
+					fn["strict"] = strict
+				}
 			}
-			name := strings.TrimSpace(asString(fn["name"]))
-			if name == "" {
+			name, _ := fn["name"].(string)
+			if name == "" || strings.TrimSpace(name) != name {
+				invalid = true
 				return
 			}
 			name = uniq(name)
@@ -459,6 +577,9 @@ func expandNamespaceTools(tools []any) ([]any, map[string]string, map[string]str
 	for _, entry := range tools {
 		collect(entry, 0, "")
 	}
+	if invalid {
+		return nil, nil, nil
+	}
 	return flat, mapping, alias
 }
 
@@ -475,15 +596,8 @@ func setToolName(item map[string]any, name string) {
 // 只返回 function 体（name/description/parameters），由调用方按本仓约定包一层
 // {"type":"function","function":...}。
 func downgradeCustomTool(tool map[string]any) map[string]any {
-	extra := ""
-	if format, ok := tool["format"].(map[string]any); ok {
-		if def := asString(format["definition"]); def != "" {
-			extra = "\n\nGrammar:\n" + def
-		}
-	}
 	return map[string]any{
-		"name":        asString(tool["name"]),
-		"description": strings.TrimSpace(asString(tool["description"]) + "\n\n" + customToolHint + extra),
+		"name": tool["name"], "description": asString(tool["description"]),
 		"parameters": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -492,7 +606,7 @@ func downgradeCustomTool(tool map[string]any) map[string]any {
 					"description": "Complete raw payload for this tool, verbatim.",
 				},
 			},
-			"required": []any{"input"},
+			"required": []any{"input"}, "additionalProperties": false,
 		},
 	}
 }
@@ -505,30 +619,24 @@ func downgradeCustomTool(tool map[string]any) map[string]any {
 // 半截的内容当成可执行调用发出去。
 func unwrapCustomInput(args string) (string, bool) {
 	s := strings.TrimSpace(args)
-	if s == "" {
+	// Decode the sole key explicitly: Unmarshal into a map would accept duplicate inputs.
+	if !json.Valid([]byte(s)) {
 		return "", false
 	}
-	var parsed any
-	if json.Unmarshal([]byte(s), &parsed) != nil {
-		return "", false
+	dec := json.NewDecoder(strings.NewReader(s))
+	first, _ := dec.Token()
+	if first == json.Delim('{') {
+		key, _ := dec.Token()
+		if key != "input" {
+			return "", false
+		}
+		first, _ = dec.Token()
+		if dec.More() {
+			return "", false
+		}
 	}
-	switch v := parsed.(type) {
-	case string:
-		if v == "" {
-			return "", false
-		}
-		return v, true
-	case map[string]any:
-		if len(v) != 1 {
-			return "", false
-		}
-		in, ok := v["input"].(string)
-		if !ok || in == "" {
-			return "", false
-		}
-		return in, true
-	}
-	return "", false
+	input, ok := first.(string)
+	return input, ok && input != ""
 }
 
 // marshalCustomInput 把回传的 freeform 输入打包成 Chat 工具参数（与 downgrade 对称）。
@@ -561,6 +669,9 @@ func firstNonNil(vals ...any) any {
 // （custom 工具名集合、出站名 -> namespace、出站名 -> 客户端原名）。
 func convertTools(tools []any) ([]any, map[string]bool, map[string]string, map[string]string) {
 	flat, nsMap, alias := expandNamespaceTools(tools)
+	if flat == nil {
+		return nil, nil, nil, nil
+	}
 	out := make([]any, 0, len(flat))
 	custom := map[string]bool{}
 	for _, t := range flat {
@@ -570,9 +681,25 @@ func convertTools(tools []any) ([]any, map[string]bool, map[string]string, map[s
 			continue
 		}
 		if strings.EqualFold(asString(m["type"]), "custom") {
-			if n := asString(m["name"]); n != "" {
-				custom[n] = true
+			// A grammar cannot be enforced by a string schema or a prose hint.
+			if m["format"] != nil {
+				format, _ := m["format"].(map[string]any)
+				if len(format) != 1 || format["type"] != "text" {
+					return nil, nil, nil, nil
+				}
 			}
+			for key := range m {
+				switch key {
+				case "name", "type", "description", "format":
+				default:
+					return nil, nil, nil, nil
+				}
+			}
+			n, _ := m["name"].(string)
+			if n == "" {
+				return nil, nil, nil, nil
+			}
+			custom[n] = true
 			// 与下方普通 function 同款嵌套形状（上游只认 {"type","function"} 包裹）。
 			out = append(out, map[string]any{"type": "function", "function": downgradeCustomTool(m)})
 			continue
@@ -599,25 +726,45 @@ func convertTools(tools []any) ([]any, map[string]bool, map[string]string, map[s
 
 // flatToolChoice tool_choice 点名了重名改名过的工具时，映射成出站扁平名。
 func (m *responsesMeta) flatToolChoice(v any) any {
-	if m == nil || len(m.alias) == 0 {
+	if s, ok := v.(string); ok {
+		if toolsForbidden(s) || s == "auto" || s == "required" {
+			return s
+		}
+		if flat := m.names[[2]string{s, ""}]; flat != "" {
+			return flat
+		}
+		return nil
+	}
+	t, ok := v.(map[string]any)
+	if !ok || len(t) == 1 {
 		return v
 	}
-	switch t := v.(type) {
-	case string:
-		return m.flatName(t, "")
-	case map[string]any:
-		ns := asString(t["namespace"])
-		if n := asString(t["name"]); n != "" {
-			t["name"] = m.flatName(n, ns)
-		}
-		if fn, ok := t["function"].(map[string]any); ok {
-			if n := asString(fn["name"]); n != "" {
-				fn["name"] = m.flatName(n, ns)
-			}
-		}
-		return t
+	typ, _ := t["type"].(string)
+	if typ != "custom" && typ != "function" {
+		return nil
 	}
-	return v
+	ns, _ := t["namespace"].(string)
+	if _, ok := t["namespace"]; ok {
+		if ns == "" {
+			return nil
+		}
+		delete(t, "namespace")
+	}
+	if len(t) != 2 {
+		return nil
+	}
+	if nested, ok := t["function"]; ok {
+		t, _ = nested.(map[string]any)
+		if len(t) != 1 || typ != "function" {
+			return nil
+		}
+	}
+	name, _ := t["name"].(string)
+	flat := m.names[[2]string{name, ns}]
+	if flat == "" || m.isCustom(flat) != (typ == "custom") {
+		return nil
+	}
+	return map[string]any{"type": "function", "name": flat}
 }
 
 // appendVisibleReasoning 把两段思考文本按序拼接成回放用的 reasoning_content：任一为空
@@ -721,6 +868,9 @@ func reasoningStartsAssistant(target map[string]any) bool {
 // A nil result rejects the entire input; never invent a user or system role.
 func convertInputItems(items []any, meta *responsesMeta) []any {
 	out := make([]any, 0, len(items))
+	// Validate the original identity before Chat flattens namespaces and custom calls.
+	type callIdentity struct{ resultType, name, namespace, wireName string }
+	calls := make(map[string]callIdentity)
 	var pending []any
 	var toolTurnText map[string]any
 	// pendingReasoning 暂存 reasoning 项提取出的思考文本，等它所属的 assistant 内容
@@ -757,7 +907,7 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 		if typ == "" && m["role"] == "tool" && asString(m["tool_call_id"]) != "" {
 			// Chat-shaped tool results use the same pairing checks.
 			m = map[string]any{"type": "function_call_output", "call_id": m["tool_call_id"],
-				"name": m["name"], "output": m["content"]}
+				"name": m["name"], "namespace": m["namespace"], "output": m["content"]}
 			typ = "function_call_output"
 		}
 		if replayInert(m) {
@@ -795,6 +945,25 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 			if _, ok := m["arguments"].(string); typ == "function_call" && !ok {
 				return nil
 			}
+			if m["status"] != nil && m["status"] != "completed" {
+				return nil
+			}
+			if typ == "custom_tool_call" {
+				if input, ok := m["input"].(string); !ok || input == "" {
+					return nil
+				}
+			}
+			ns, ok := m["namespace"].(string)
+			if !ok && m["namespace"] != nil {
+				return nil
+			}
+			if meta != nil {
+				if flat := meta.names[[2]string{asString(m["name"]), ns}]; flat != "" && meta.isCustom(flat) != (typ == "custom_tool_call") {
+					return nil
+				}
+			}
+			name := asString(m["name"])
+			calls[asString(m["call_id"])] = callIdentity{typ + "_output", name, ns, meta.flatName(name, ns)}
 			pending = append(pending, toToolCall(m, meta))
 			continue
 		case "function_call_output", "custom_tool_call_output":
@@ -803,12 +972,16 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 			id, _ := m["call_id"].(string)
 			// A tool result cannot carry images on the chat wire. Moving them would invent a user turn.
 			text, ok := convertContent(m["output"]).(string)
-			if id == "" || !ok || pendingReasoning != "" {
+			call := calls[id]
+			if id == "" || !ok || pendingReasoning != "" || typ != call.resultType ||
+				(m["name"] != nil && m["name"] != call.name) ||
+				(m["namespace"] != nil && m["namespace"] != call.namespace) {
 				return nil
 			}
+			delete(calls, id)
 			msg := map[string]any{"role": "tool", "tool_call_id": id, "content": text}
-			if name, ok := m["name"].(string); ok {
-				msg["name"] = name
+			if m["name"] != nil {
+				msg["name"] = call.wireName
 			}
 			out = append(out, msg)
 			continue
@@ -846,6 +1019,12 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 			if tcs, ok := m["tool_calls"].([]any); !ok && m["tool_calls"] != nil {
 				return nil
 			} else if len(tcs) > 0 {
+				for _, raw := range tcs {
+					tc, _ := raw.(map[string]any)
+					fn, _ := tc["function"].(map[string]any)
+					name, _ := fn["name"].(string)
+					calls[asString(tc["id"])] = callIdentity{"function_call_output", name, "", name}
+				}
 				msg["tool_calls"] = tcs
 			} else if asString(msg["content"]) != "" && m["phase"] != "final_answer" {
 				toolTurnText = msg
@@ -999,6 +1178,13 @@ func chatCompletionToResponse(obj map[string]any, meta *responsesMeta) map[strin
 		}
 	}
 	status, details := responsesStatusFromFinish(fr)
+	tcs, ok := msg["tool_calls"].([]any)
+	x := streamState{id: id, status: status, incompleteDetails: details, finish: fr, invalidTool: !ok && msg["tool_calls"] != nil}
+	if len(tcs) > 0 {
+		x.addToolDeltas(tcs, false)
+	}
+	items := x.toolItems(meta)
+	status, details = x.status, x.incompleteDetails
 	output := []any{}
 	if msg != nil {
 		if rc, ok := msg["reasoning_content"].(string); ok && rc != "" {
@@ -1010,7 +1196,6 @@ func chatCompletionToResponse(obj map[string]any, meta *responsesMeta) map[strin
 			})
 		}
 		content, _ := msg["content"].(string)
-		tcs, _ := msg["tool_calls"].([]any)
 		if content != "" || len(tcs) == 0 {
 			phase := "final_answer"
 			if len(tcs) > 0 {
@@ -1025,51 +1210,7 @@ func chatCompletionToResponse(obj map[string]any, meta *responsesMeta) map[strin
 				"content": []any{map[string]any{"type": "output_text", "text": content}},
 			})
 		}
-		for i, tci := range tcs {
-			tc, _ := tci.(map[string]any)
-			if tc == nil {
-				continue
-			}
-			fn, _ := tc["function"].(map[string]any)
-			name, args := "", ""
-			if fn != nil {
-				name = asString(fn["name"])
-				args = asString(fn["arguments"])
-			}
-			callID := asString(tc["id"])
-			if callID == "" {
-				callID = fmt.Sprintf("call_%s_%d", id, i)
-			}
-			var item map[string]any
-			if meta.isCustom(name) {
-				// custom(freeform) 回程还原：载荷是整段字符串，不是 JSON 参数。
-				// 形态非法（截断的半截 JSON / 多键 / 非字符串）时按 incomplete 下发：
-				// 客户端不会执行未完成的调用，也不能拿半截补丁去打补丁。
-				input, ok := unwrapCustomInput(args)
-				itemStatus := status
-				if !ok {
-					log.Printf("WARN: [responses] custom 载荷形态非法，按不可执行下发 name=%s", name)
-					input, itemStatus = "", "incomplete"
-				}
-				item = map[string]any{
-					"id":      callID,
-					"type":    "custom_tool_call",
-					"call_id": callID,
-					"name":    name,
-					"input":   input,
-					"status":  itemStatus,
-				}
-			} else {
-				item = map[string]any{
-					"id":        callID,
-					"type":      "function_call",
-					"call_id":   callID,
-					"name":      name,
-					"arguments": args,
-					"status":    status,
-				}
-			}
-			meta.fixupItem(item)
+		for _, item := range items {
 			output = append(output, item)
 		}
 	}
@@ -1263,7 +1404,11 @@ func (w *responsesWriter) archive(resp map[string]any, status string) {
 	if !w.archiving() {
 		return
 	}
-	w.store.complete(w.state.id, resp, status)
+	var hosted []any
+	if w.meta != nil {
+		hosted = w.meta.hostedHistory
+	}
+	w.store.completeWithHistory(w.state.id, resp, status, hosted)
 }
 
 // discardRecord 请求异常结束（客户端断开 / 上游错误）时清掉在途档案，别让一个永远
@@ -1283,44 +1428,33 @@ func (w *responsesWriter) abort(code int) {
 
 type streamState struct {
 	created, failed, completed bool
-	// sawFinish/sawDone 上游正常收尾的两种标志：finish_reason 与 [DONE]。
-	// 两者都没有就结束 = 异常 EOF / 断流，此时工具载荷不可信（见 closeOpenItems）。
-	sawFinish, sawDone    bool
-	hasTools              bool
-	id, model             string
-	createdAt             int64
-	outN                  int
-	seq                   int // SSE 事件序号（sequence_number，当前 Responses wire 契约要求）
-	status                string
-	incompleteDetails     map[string]any
-	reasoningOpen         bool
-	reasoningIdx          int
-	reasoningID           string
-	reasoningText         strings.Builder
-	messageOpen, textOpen bool
-	messageIdx            int
-	msgID                 string
-	messageText           strings.Builder
-	tools                 map[int]*toolAcc
-	toolOrder             []int
-	usage                 map[string]any
-	output                []any
+	finish                     string
+	invalidTool                bool
+	hasTools                   bool
+	id, model                  string
+	createdAt                  int64
+	outN                       int
+	seq                        int // SSE 事件序号（sequence_number，当前 Responses wire 契约要求）
+	status                     string
+	incompleteDetails          map[string]any
+	reasoningOpen              bool
+	reasoningIdx               int
+	reasoningID                string
+	reasoningText              strings.Builder
+	messageOpen, textOpen      bool
+	messageIdx                 int
+	msgID                      string
+	messageText                strings.Builder
+	tools                      map[int]*toolAcc
+	toolOrder                  []int
+	usage                      map[string]any
+	output                     []any
 }
 
 type toolAcc struct {
-	idx, outIdx    int
-	id, name       string
-	args           strings.Builder
-	opened, closed bool
-	custom         bool // 客户端声明为 custom(freeform)：回程发 custom_tool_call 类 item
-}
-
-// toolDeltaEvent 按工具类型选流式增量事件名（custom 是 input 语义而非 arguments）。
-func (w *responsesWriter) toolDeltaEvent(acc *toolAcc) string {
-	if acc.custom {
-		return "response.custom_tool_call_input.delta"
-	}
-	return "response.function_call_arguments.delta"
+	id, name string
+	args     strings.Builder
+	parts    []string
 }
 
 func (w *responsesWriter) Header() http.Header { return w.ResponseWriter.Header() }
@@ -1344,6 +1478,8 @@ func (w *responsesWriter) Write(p []byte) (int, error) {
 			frame := string(bytes.TrimSpace(w.rest[:i]))
 			w.rest = w.rest[i+2:]
 			if err := w.handleFrame(frame); err != nil {
+				w.aborted = true
+				w.discardRecord()
 				return len(p), err
 			}
 		}
@@ -1364,9 +1500,19 @@ func (w *responsesWriter) finish() {
 	}
 	if w.stream {
 		if strings.Contains(w.Header().Get("Content-Type"), "event-stream") || w.hdrSent {
+			if !w.x.created && !w.x.completed && !w.x.failed {
+				_ = w.emitFailed(nil)
+				return
+			}
 			if w.x.created && !w.x.completed && !w.x.failed {
-				_ = w.closeOpenItems()
-				_ = w.emitCompleted()
+				if w.x.finish == "" {
+					w.applyFinishReason("length")
+				}
+				if w.closeOpenItems() == nil {
+					_ = w.emitCompleted()
+				} else {
+					w.discardRecord()
+				}
 			}
 			return
 		}
@@ -1383,6 +1529,7 @@ func (w *responsesWriter) flushJSON() {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if len(w.body) == 0 {
+		w.discardRecord()
 		w.ResponseWriter.WriteHeader(status)
 		return
 	}
@@ -1414,7 +1561,7 @@ func (w *responsesWriter) flushJSON() {
 	// 非流式同一条判据：只有思考、没有正文与工具调用 → 502 让客户端重试，不再回
 	// 一个「成功但内容为空」的 Responses 对象（客户端会把空 output 当模型没话说的
 	// 正常收尾）。流式侧见 emitCompleted 的同名判定。
-	if !w.allowReasoningOnly && responsesReasoningOnly(raw) {
+	if resp["status"] != "incomplete" && !w.allowReasoningOnly && responsesReasoningOnly(raw) {
 		log.Printf("WARN: [responses] 非流式：上游只返回思考、正文与工具调用皆空 → 502 empty_reasoning_only（交客户端重试）")
 		w.discardRecord()
 		writeOpenAIError(w.ResponseWriter, http.StatusBadGateway, "empty_reasoning_only",
@@ -1494,9 +1641,10 @@ func (w *responsesWriter) handleFrame(frame string) error {
 	if strings.HasPrefix(frame, ":") {
 		return w.emitRaw(frame + "\n\n")
 	}
-	if strings.HasPrefix(frame, "data: [DONE]") {
-		w.x.sawDone = true
-		_ = w.closeOpenItems()
+	if frame == "data: [DONE]" {
+		if err := w.closeOpenItems(); err != nil {
+			return err
+		}
 		return w.emitCompleted()
 	}
 	payload, ok := strings.CutPrefix(frame, "data: ")
@@ -1505,7 +1653,7 @@ func (w *responsesWriter) handleFrame(frame string) error {
 	}
 	var obj map[string]any
 	if json.Unmarshal([]byte(payload), &obj) != nil {
-		return nil
+		return w.emitFailed(nil)
 	}
 	if errObj, ok := obj["error"]; ok {
 		return w.emitFailed(errObj)
@@ -1589,16 +1737,22 @@ func (w *responsesWriter) handleChunk(obj map[string]any) error {
 				return err
 			}
 		}
-		if tcs, ok := delta["tool_calls"].([]any); ok {
-			if err := w.handleToolDeltas(tcs); err != nil {
-				return err
+		if tcs, ok := delta["tool_calls"].([]any); len(tcs) > 0 {
+			if w.x.finish != "" {
+				w.x.invalidTool = true
 			}
+			w.x.addToolDeltas(tcs, true)
+		} else if !ok && delta["tool_calls"] != nil {
+			w.x.invalidTool = true
 		}
 	}
 	if fr, ok := c["finish_reason"].(string); ok && fr != "" {
-		w.x.sawFinish = true
+		if w.x.finish != "" && w.x.finish != fr {
+			w.x.invalidTool = true
+			return nil
+		}
+		w.x.finish = fr
 		w.applyFinishReason(fr)
-		return w.closeOpenItems()
 	}
 	return nil
 }
@@ -1620,8 +1774,10 @@ func responsesStatusFromFinish(fr string) (string, map[string]any) {
 		return "incomplete", map[string]any{"reason": "max_output_tokens"}
 	case "content_filter":
 		return "incomplete", map[string]any{"reason": "content_filter"}
-	default:
+	case "stop", "tool_calls":
 		return "completed", nil
+	default:
+		return "incomplete", map[string]any{"reason": "unknown_finish_reason"}
 	}
 }
 
@@ -1698,200 +1854,150 @@ func (w *responsesWriter) ensureMessageText() error {
 	})
 }
 
-func (w *responsesWriter) handleToolDeltas(tcs []any) error {
-	if len(tcs) > 0 {
-		w.x.hasTools = true
+// Keep arguments private until the entire parallel batch has a trustworthy terminal.
+func (x *streamState) addToolDeltas(tcs []any, stream bool) {
+	x.hasTools = true
+	if x.tools == nil {
+		x.tools = map[int]*toolAcc{}
 	}
-	if err := w.closeReasoning(); err != nil {
-		return err
-	}
-	if err := w.closeMessage(); err != nil {
-		return err
-	}
-	if w.x.tools == nil {
-		w.x.tools = map[int]*toolAcc{}
-	}
-	for _, tci := range tcs {
-		tc, _ := tci.(map[string]any)
-		if tc == nil {
-			continue
-		}
-		idx := 0
-		if v, ok := tc["index"].(float64); ok {
-			idx = int(v)
-		}
-		acc, ok := w.x.tools[idx]
-		if !ok {
-			acc = &toolAcc{idx: idx}
-			w.x.tools[idx] = acc
-			w.x.toolOrder = append(w.x.toolOrder, idx)
-		}
-		if id := asString(tc["id"]); id != "" {
-			acc.id = id
-		} else if acc.id == "" {
-			acc.id = fmt.Sprintf("call_%s_%d", w.x.id, idx)
-		}
-		fn, _ := tc["function"].(map[string]any)
-		args := ""
-		if fn != nil {
-			if n := asString(fn["name"]); n != "" {
-				acc.name = n
-				acc.custom = w.meta.isCustom(n)
-			}
-			args = asString(fn["arguments"])
-		}
-		if args != "" {
-			acc.args.WriteString(args)
-		}
-		// ponytail: 无名调用不是合法 Responses item——先攒着，等名字到了再宣告，
-		// 宣告时把已攒参数作为整段 delta 一次性发出（relaykit 同款）。
-		if !acc.opened {
-			if acc.name == "" {
+	for i, raw := range tcs {
+		tc, _ := raw.(map[string]any)
+		idx := i
+		if stream && tc["index"] != nil {
+			n, ok := tc["index"].(float64)
+			if !ok || n < 0 || float64(int(n)) != n {
+				x.invalidTool = true
 				continue
 			}
-			if err := w.openTool(acc); err != nil {
-				return err
-			}
-			if acc.args.Len() > 0 {
-				if err := w.emit(w.toolDeltaEvent(acc), map[string]any{
-					"item_id":      acc.id,
-					"output_index": acc.outIdx,
-					"delta":        acc.args.String(),
-				}); err != nil {
-					return err
-				}
-			}
-			continue
+			idx = int(n)
 		}
-		if args != "" {
-			if err := w.emit(w.toolDeltaEvent(acc), map[string]any{
-				"item_id":      acc.id,
-				"output_index": acc.outIdx,
-				"delta":        args,
-			}); err != nil {
-				return err
+		acc := x.tools[idx]
+		if acc == nil {
+			acc = &toolAcc{}
+			x.tools[idx] = acc
+			x.toolOrder = append(x.toolOrder, idx)
+		}
+		fn, _ := tc["function"].(map[string]any)
+		id, idOK := tc["id"].(string)
+		name, nameOK := fn["name"].(string)
+		args, argsOK := fn["arguments"].(string)
+		if tc == nil || tc["type"] != nil && tc["type"] != "function" || fn == nil && tc["function"] != nil ||
+			!argsOK && fn["arguments"] != nil || !idOK && tc["id"] != nil || !nameOK && fn["name"] != nil ||
+			id != "" && acc.id != "" && id != acc.id || name != "" && acc.name != "" && name != acc.name {
+			x.invalidTool = true
+		}
+		if id != "" {
+			acc.id = id
+		}
+		if name != "" {
+			acc.name = name
+		}
+		acc.args.WriteString(args)
+		if stream && acc.name != "" && (args != "" || len(acc.parts) == 0 && acc.args.Len() > 0) {
+			if len(acc.parts) == 0 {
+				args = acc.args.String()
 			}
+			acc.parts = append(acc.parts, args)
 		}
 	}
-	return nil
 }
 
-func (w *responsesWriter) openTool(acc *toolAcc) error {
-	if acc.opened {
+func (x *streamState) toolItems(meta *responsesMeta) []map[string]any {
+	if len(x.toolOrder) == 0 && !x.invalidTool && x.finish != "tool_calls" {
 		return nil
 	}
-	acc.outIdx = w.nextIdx()
-	if acc.id == "" {
-		acc.id = "call_" + asString(acc.idx)
+	valid := !x.invalidTool && x.finish == "tool_calls" && len(x.toolOrder) > 0 && x.status == "completed"
+	seen := map[string]bool{}
+	var items []map[string]any
+	for _, idx := range x.toolOrder {
+		acc := x.tools[idx]
+		if strings.TrimSpace(acc.name) == "" {
+			log.Printf("WARN: [responses] 上游给了工具调用但缺函数名 idx=%d", idx)
+			valid = false
+			continue
+		}
+		if acc.id == "" {
+			valid = false
+			acc.id = fmt.Sprintf("call_%s_%d", x.id, idx)
+		}
+		if seen[acc.id] || strings.TrimSpace(acc.id) == "" {
+			valid = false
+		}
+		seen[acc.id] = true
+		acc.name = meta.wireName(acc.name)
+		item := map[string]any{"name": acc.name, "id": acc.id, "call_id": acc.id, "status": "completed"}
+		meta.fixupItem(item)
+		key := [2]string{asString(item["name"]), asString(item["namespace"])}
+		if meta != nil && (meta.forbidden || meta.selected != "" && meta.selected != acc.name || meta.names != nil && meta.names[key] != acc.name) {
+			valid = false
+		}
+		args := acc.args.String()
+		if meta.isCustom(acc.name) {
+			input, ok := unwrapCustomInput(args)
+			if !ok {
+				valid = false
+			}
+			item["type"], item["input"] = "custom_tool_call", input
+			acc.parts = []string{input}
+		} else {
+			if !strings.HasPrefix(strings.TrimSpace(args), "{") || !json.Valid([]byte(args)) {
+				valid = false
+			}
+			item["type"], item["arguments"] = "function_call", args
+		}
+		items = append(items, item)
 	}
-	acc.opened = true
-	item := map[string]any{
-		"id":      acc.id,
-		"status":  "in_progress",
-		"call_id": acc.id,
-		"name":    acc.name,
+	if !valid {
+		if x.status != "incomplete" {
+			x.status = "incomplete"
+			x.incompleteDetails = map[string]any{"reason": "invalid_tool_call"}
+		}
+		for _, item := range items {
+			item["status"] = "incomplete"
+			if item["type"] == "function_call" {
+				item["arguments"] = ""
+			} else {
+				item["input"] = ""
+			}
+		}
 	}
-	if acc.custom {
-		item["type"], item["input"] = "custom_tool_call", ""
-	} else {
-		item["type"], item["arguments"] = "function_call", ""
-	}
-	// namespace 必须在 added 就带上：客户端从 added 事件派发执行器，补到 done 已太晚。
-	w.meta.fixupItem(item)
-	return w.emit("response.output_item.added", map[string]any{
-		"output_index": acc.outIdx,
-		"item":         item,
-	})
+	return items
 }
 
 func (w *responsesWriter) closeOpenItems() error {
+	items := w.x.toolItems(w.meta)
 	if err := w.closeReasoning(); err != nil {
 		return err
 	}
 	if err := w.closeMessage(); err != nil {
 		return err
 	}
-	for _, idx := range w.x.toolOrder {
-		acc := w.x.tools[idx]
-		if acc == nil || acc.closed || acc.name == "" {
-			// 无名调用不是合法 item，丢弃。但**不能静默**：上游给了工具调用、
-			// 客户端一个都没收到，表现就是「模型说完一句就停」，而网关这层
-			// 一条日志都没有——排障时完全看不见。
-			//
-			// 注意只有 acc.closed 的**不算**：收尾会被调用多次（finish_reason 与
-			// [DONE] 各一次），已发出去的工具调用第二次扫描必然命中这里，把它报成
-			// 「缺函数名」会让整条排障线跑偏（实测每条请求都打一行，全是误报）。
-			if acc != nil && !acc.closed && acc.args.Len() > 0 {
-				log.Printf("WARN: [responses] 上游给了工具调用但缺函数名（idx=%d id=%s args=%dB）→ 丢弃，客户端只会看到正文",
-					idx, acc.id, acc.args.Len())
-			}
-			continue
+	for i, item := range items {
+		idx := w.nextIdx()
+		field, event := "arguments", "response.function_call_arguments"
+		if item["type"] == "custom_tool_call" {
+			field, event = "input", "response.custom_tool_call_input"
 		}
-		if !acc.opened {
-			if err := w.openTool(acc); err != nil {
-				return err
-			}
-			if acc.args.Len() > 0 {
-				if err := w.emit(w.toolDeltaEvent(acc), map[string]any{
-					"item_id":      acc.id,
-					"output_index": acc.outIdx,
-					"delta":        acc.args.String(),
-				}); err != nil {
+		head := maps.Clone(item)
+		head[field] = ""
+		head["status"] = "in_progress"
+		if err := w.emit("response.output_item.added", map[string]any{"output_index": idx, "item": head}); err != nil {
+			return err
+		}
+		if item["status"] == "completed" {
+			for _, part := range w.x.tools[w.x.toolOrder[i]].parts {
+				if err := w.emit(event+".delta", map[string]any{"item_id": item["id"], "output_index": idx, "delta": part}); err != nil {
 					return err
 				}
 			}
-		}
-		var item map[string]any
-		if acc.custom {
-			input, ok := unwrapCustomInput(acc.args.String())
-			status := w.itemStatus()
-			// 残缺的 custom 调用不作为可执行调用发出：delta 已经流出去的收不回来，
-			// 用 item 的 status=incomplete 表达 —— 客户端不会执行未完成的调用。
-			if !ok || !(w.x.sawFinish || w.x.sawDone) {
-				log.Printf("WARN: [responses] custom 调用残缺（载荷可信=%v 正常收尾=%v），按不可执行下发 name=%s",
-					ok, w.x.sawFinish || w.x.sawDone, acc.name)
-				if !ok {
-					input = ""
-				}
-				status = "incomplete"
-			}
-			if err := w.emit("response.custom_tool_call_input.done", map[string]any{
-				"item_id":      acc.id,
-				"output_index": acc.outIdx,
-				"input":        input,
-			}); err != nil {
+			if err := w.emit(event+".done", map[string]any{"item_id": item["id"], "output_index": idx, field: item[field]}); err != nil {
 				return err
 			}
-			item = map[string]any{
-				"id": acc.id, "type": "custom_tool_call", "status": status,
-				"call_id": acc.id, "name": acc.name, "input": input,
-			}
-		} else {
-			if err := w.emit("response.function_call_arguments.done", map[string]any{
-				"item_id":      acc.id,
-				"output_index": acc.outIdx,
-				"arguments":    acc.args.String(),
-			}); err != nil {
-				return err
-			}
-			item = map[string]any{
-				"id":        acc.id,
-				"type":      "function_call",
-				"status":    w.itemStatus(),
-				"call_id":   acc.id,
-				"name":      acc.name,
-				"arguments": acc.args.String(),
-			}
 		}
-		w.meta.fixupItem(item)
-		if err := w.emit("response.output_item.done", map[string]any{
-			"output_index": acc.outIdx,
-			"item":         item,
-		}); err != nil {
+		if err := w.emit("response.output_item.done", map[string]any{"output_index": idx, "item": item}); err != nil {
 			return err
 		}
 		w.x.output = append(w.x.output, item)
-		acc.closed = true
 	}
 	return nil
 }
@@ -1998,6 +2104,13 @@ func (w *responsesWriter) emitPreItems() error {
 		head := map[string]any{"id": item["id"], "type": item["type"], "status": "in_progress"}
 		if err := w.emit("response.output_item.added", map[string]any{"output_index": idx, "item": head}); err != nil {
 			return err
+		}
+		if item["type"] == "web_search_call" && item["status"] == "completed" {
+			for _, stage := range []string{"in_progress", "searching", asString(item["status"])} {
+				if err := w.emit("response.web_search_call."+stage, map[string]any{"output_index": idx, "item_id": item["id"]}); err != nil {
+					return err
+				}
+			}
 		}
 		if err := w.emit("response.output_item.done", map[string]any{"output_index": idx, "item": item}); err != nil {
 			return err
@@ -2234,6 +2347,7 @@ type storedResponse struct {
 	model    string
 	input    []any
 	response map[string]any
+	hosted   []any
 	status   string
 	cancel   func()
 	expires  time.Time
@@ -2283,7 +2397,7 @@ func jsonSize(v any) int {
 // expandPreviousResponse 里展开。
 func parseResponsesState(body []byte) (*responsesState, error) {
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
+	if err := decodeResponsesRequest(body, &obj); err != nil {
 		return nil, err
 	}
 	st := &responsesState{id: newResponsesID(), model: asString(obj["model"])}
@@ -2392,7 +2506,7 @@ func (h *Handler) expandPreviousResponse(st *responsesState, body []byte) ([]byt
 		return nil, errResponsesReplayTooLarge
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
+	if err := decodeResponsesRequest(body, &obj); err != nil {
 		return nil, err
 	}
 	obj["input"] = append(append([]any{}, hist...), st.input...)
@@ -2447,6 +2561,9 @@ func (s *responsesStore) begin(rec *storedResponse) bool {
 // complete 落成品对象；已被 cancel 抢先置为 cancelled 时保留取消结果（取消先手赢，
 // 不能把用户已经取消的响应事后改写成 completed）。
 func (s *responsesStore) complete(id string, response map[string]any, status string) {
+	s.completeWithHistory(id, response, status, nil)
+}
+func (s *responsesStore) completeWithHistory(id string, response map[string]any, status string, hosted []any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.byID[id]
@@ -2454,6 +2571,9 @@ func (s *responsesStore) complete(id string, response map[string]any, status str
 		return
 	}
 	size := jsonSize(rec.input) + jsonSize(response)
+	if len(hosted) > 0 {
+		size += jsonSize(hosted)
+	}
 	if size > responsesStoredMaxBytes {
 		delete(s.byID, id)
 		s.bytes -= rec.size
@@ -2462,6 +2582,7 @@ func (s *responsesStore) complete(id string, response map[string]any, status str
 		return
 	}
 	s.bytes += size - rec.size
+	rec.hosted = hosted
 	rec.response, rec.status, rec.size = response, status, size
 	rec.cancel = nil
 	rec.expires = s.now().Add(responsesStoreTTL)
@@ -2614,8 +2735,26 @@ func (s *responsesStore) history(id string) ([]any, int, bool) {
 			return nil, 0, false
 		}
 		items = append(items, rec.input...)
+		items = append(items, rec.hosted...)
 		if out, ok := rec.response["output"].([]any); ok {
-			items = append(items, out...)
+			var hasReasoning, hasAssistant bool
+			for _, raw := range out {
+				// Truncated calls are diagnostic shells, never replayable assistant actions.
+				item, _ := raw.(map[string]any)
+				if item["status"] == "incomplete" && (item["type"] == "function_call" || item["type"] == "custom_tool_call") {
+					continue
+				}
+				if item["type"] == "reasoning" {
+					text, valid := reasoningItemText(item)
+					hasReasoning = hasReasoning || (valid && text != "")
+				}
+				hasAssistant = hasAssistant || reasoningStartsAssistant(item)
+				items = append(items, raw)
+			}
+			// Only archived model output proves an independent reasoning-only turn.
+			if hasReasoning && !hasAssistant {
+				items = append(items, map[string]any{"role": "assistant", "content": ""})
+			}
 		}
 		size += rec.size
 	}

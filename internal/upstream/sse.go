@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -103,6 +102,10 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 
 // Aggregate retains the distinction between explicit stop and DONE-only completion.
 func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
+	return (*ToolValidation)(nil).Aggregate(r, repair)
+}
+
+func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model     string
@@ -116,14 +119,7 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 		validEvents   int
 		sawDone       bool // 上游显式发过 data: [DONE]（正常收尾）
 		sawFinish     bool // 上游显式给过非空 finish_reason（与默认值 "stop" 区分开）
-		toolCalls     = map[int]map[string]any{}
-		toolOrder     []int
-		// toolSeq 缺 index 的 tool_call 的分配序号源：跨帧延续「最近分配」槽位，
-		// 同帧内递增（见 mergeToolCallsChunk 注释）。
-		toolSeq int
-		// idIndex id → 已分配的 index：跨帧持续（延续碎片的 id 常出现在后续帧），
-		// 供缺 index 时按 id 归位既有调用（见 mergeToolCallsChunk 注释）。
-		idIndex = map[string]int{}
+		batch         toolBatch
 		// frameErr 本流第一个业务错误帧（标准 error 帧或顶层 code/msg 帧）。
 		// 只在聚合体没有任何可交付产出时生效：有正文/推理/工具调用的流里，
 		// 迟到错误帧不能把已经生成的内容判死。
@@ -142,65 +138,6 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 		content.WriteString(txt)
 		gotAnyContent = true
 	}
-	// mergeToolCallsChunk 把一段 tool_calls 数组按 index 合并进累计表。
-	// delta（流式分片，按 index 累积）与 message（非 delta 整条）共用同一合并逻辑，
-	// 保证「上游给的身份/函数名不丢、arguments 拼接语义一致」。
-	//
-	// index 缺失兼容：OpenAI 规范要求 delta 帧的 tool_call 带 index（标记分片归属），
-	// 但部分上游省略它。此前缺 index 一律归 0——多调用场景下不同 call 被合并进同一
-	// index 槽，arguments 串联、name 互相覆盖（数据污染）。修法按「id 优先、lastIdx 兜底」：
-	//   - 带 index → 按 index 累积（合规形态，零改动）；
-	//   - 缺 index 带 id 且 id 已见过 → 延续该 id 所在 index；
-	//   - 缺 index 带 id 且 id 是新的 → 开新序号（多调用不合并）；
-	//   - 缺 index 无 id → 追加到最近收到碎片的 index（单个调用的延续分片无 id
-	//     是标准形态），无既往则开新号。
-	// 带 index 的碎片照常按 index 累积，不受影响。
-	// nextToolIndex 分配下一个不冲突的缺 index 序号：从 toolSeq 起递增跳过既有
-	// index（合规流的 index 是 0..N-1，缺 index 的补位不能覆盖它们）。
-	nextToolIndex := func() int {
-		for {
-			idx := toolSeq
-			toolSeq++
-			if _, used := toolCalls[idx]; !used {
-				return idx
-			}
-		}
-	}
-	mergeToolCallsChunk := func(tcs []any) {
-		for _, tc := range tcs {
-			call, ok := tc.(map[string]any)
-			if !ok {
-				continue
-			}
-			idx := -1
-			if v, ok := call["index"].(float64); ok {
-				idx = int(v)
-			} else if cid, _ := call["id"].(string); cid != "" {
-				if mid, seen := idIndex[cid]; seen {
-					idx = mid // 该 id 已归位过：延续既有调用（跨帧有效）
-				} else {
-					idx = nextToolIndex()
-				}
-			} else if len(toolOrder) > 0 {
-				idx = toolOrder[len(toolOrder)-1] // 无 id 碎片：延续最近调用
-			} else {
-				idx = nextToolIndex()
-			}
-			merged, seen := toolCalls[idx]
-			if !seen {
-				merged = map[string]any{"index": idx}
-				toolCalls[idx] = merged
-				toolOrder = append(toolOrder, idx)
-			}
-			if cid, _ := call["id"].(string); cid != "" {
-				idIndex[cid] = idx
-			}
-			if cid, _ := merged["id"].(string); cid != "" {
-				idIndex[cid] = idx
-			}
-			mergeToolCallDelta(merged, call)
-		}
-	}
 	// mergeMessageFields 把非 delta 的完整 message 内容并入聚合（message 是整条下发，
 	// 非流式拼接，content 只取一次）。role/reasoning_content/tool_calls 与 delta 分支
 	// 同构透出；content 同样置 gotAnyContent，与 delta 路径的 latch 语义一致
@@ -215,9 +152,6 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 		if rc, ok := msg["reasoning_content"].(string); ok {
 			reasoning.WriteString(rc)
 		}
-		if tcs, ok := msg["tool_calls"].([]any); ok {
-			mergeToolCallsChunk(tcs)
-		}
 	}
 	for {
 		line, err := br.ReadString('\n')
@@ -225,8 +159,8 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 			return nil, err
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data: ") {
-			payload := strings.TrimPrefix(line, "data: ")
+		if strings.HasPrefix(line, "data:") {
+			payload := strings.TrimSpace(line[len("data:"):])
 			if payload == "[DONE]" {
 				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
 				sawDone = true
@@ -245,6 +179,9 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 							chunks = append(chunks, c)
 						}
 					}
+				}
+				if len(chunks) == 0 && strings.Contains(payload, `"tool_calls"`) {
+					batch.invalid = true
 				}
 				for _, chunk := range chunks {
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
@@ -278,6 +215,7 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 									repair = nil
 								}
 							}
+							batch.collect(c, sawFinish, len(ch), v != nil)
 							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
 								finishReason = fr
 								sawFinish = true
@@ -291,9 +229,6 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 								}
 								if rc, ok := delta["reasoning_content"].(string); ok {
 									reasoning.WriteString(rc)
-								}
-								if tcs, ok := delta["tool_calls"].([]any); ok {
-									mergeToolCallsChunk(tcs)
 								}
 							}
 							// 有的上游把完整消息放在 message 里（非 delta）：
@@ -323,7 +258,7 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 	//
 	// 判据只认「正文/推理/工具调用全空」：只要上游真的产出过任何一项，就把内容
 	// 交给客户端（迟到错误帧最多记日志），绝不因为一个错误帧丢掉已生成的内容。
-	if frameErr != nil && !gotAnyContent && reasoning.Len() == 0 && len(toolOrder) == 0 {
+	if frameErr != nil && !gotAnyContent && reasoning.Len() == 0 && !batch.seen() {
 		return nil, frameErr
 	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
@@ -331,7 +266,7 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 	// 说完了」，而半截正文/残缺 tool_calls 会被当完整结果。同一判据（!sawDone）下方
 	// 处理 tool_calls 时早已在用，这里只是让它同时出现在客户端可见的 finish_reason 上。
 	// 正文可由 DONE 独立收尾；工具批次必须有显式终态，迟到的错误不能算正常结束。
-	interrupted := frameErr != nil || (!sawFinish && (!sawDone || len(toolOrder) != 0))
+	interrupted := frameErr != nil || (!sawFinish && (!sawDone || batch.seen()))
 	if interrupted {
 		finishReason = TruncationFinishReason
 	}
@@ -348,20 +283,11 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 	if reasoning.Len() > 0 {
 		message["reasoning_content"] = reasoning.String()
 	}
-	if len(toolOrder) > 0 {
-		sort.Ints(toolOrder)
-		calls := make([]map[string]any, 0, len(toolOrder))
-		for _, idx := range toolOrder {
-			calls = append(calls, toolCalls[idx])
-		}
-		// A valid JSON prefix is not proof of a completed tool turn. Do not dispatch
-		// part of a parallel batch after an error or a malformed final fragment.
-		if interrupted || finishReason == "length" || finishReason == "content_filter" || !completeArguments(calls) {
-			if finishReason != "content_filter" {
-				finishReason = TruncationFinishReason
-			}
-		} else {
+	if batch.seen() {
+		if calls := batch.complete(v, finishReason); calls != nil {
 			message["tool_calls"] = calls
+		} else if finishReason == "stop" || finishReason == "tool_calls" || v != nil && finishReason == "function_call" {
+			finishReason = TruncationFinishReason
 		}
 	}
 	// 出站脱敏的占位符在回复侧换回原值（issue #378）
@@ -386,7 +312,7 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 		// （不臆造：单边有值无法合成可信的 total）。
 		resp["usage"] = normalizeUsageCacheAliases(ensureUsageTotal(usage))
 	}
-	if sawFinish && repair.Enabled() {
+	if sawFinish && !batch.seen() && repair.Enabled() {
 		repair.repairResponse(resp)
 	}
 	return resp, nil
@@ -426,36 +352,6 @@ func num64(v any) (float64, bool) {
 		return float64(n), true
 	default:
 		return 0, false
-	}
-}
-
-// mergeToolCallDelta 把流式 tool_call 片段合并到累计对象：
-// id/type/function.name 直覆盖（后续分片通常缺省），function.arguments 拼接。
-func mergeToolCallDelta(merged, delta map[string]any) {
-	if v, ok := delta["id"].(string); ok && v != "" {
-		merged["id"] = v
-	}
-	if v, ok := delta["type"].(string); ok && v != "" {
-		merged["type"] = v
-	}
-	df, _ := delta["function"].(map[string]any)
-	if df == nil {
-		return
-	}
-	mf, _ := merged["function"].(map[string]any)
-	if mf == nil {
-		mf = map[string]any{}
-		merged["function"] = mf
-	}
-	if v, ok := df["name"].(string); ok && v != "" {
-		mf["name"] = v
-	}
-	if v, ok := df["arguments"].(string); ok && v != "" {
-		if prev, _ := mf["arguments"].(string); prev != "" {
-			mf["arguments"] = prev + v
-		} else {
-			mf["arguments"] = v
-		}
 	}
 }
 
@@ -698,7 +594,7 @@ func normalizeFrame(obj map[string]any) map[string]any {
 				if v, ok := d["refusal"].(string); ok && v != "" {
 					delta["refusal"] = v
 				}
-				if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
+				if tcs := aggregateCalls(d); len(tcs) > 0 {
 					delta["tool_calls"] = tcs
 				}
 				if fc, ok := d["function_call"]; ok && fc != nil {
@@ -763,11 +659,15 @@ type StreamOption func(*streamOptions)
 
 // WithToolValidation prevents a malformed argument stream from ending as executable.
 func WithToolValidation() StreamOption {
-	return func(o *streamOptions) { o.validateTools = true }
+	return new(ToolValidation).StreamOption()
+}
+
+func (v *ToolValidation) StreamOption() StreamOption {
+	return func(o *streamOptions) { o.validateTools = v }
 }
 
 type streamOptions struct {
-	validateTools bool
+	validateTools *ToolValidation
 	markup        *MarkupRepair
 	echoModel     string
 	// clientGone 客户端是否已经断开（handler 传 r.Context().Err()!=nil）。
@@ -973,7 +873,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
 	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
 	toolCallSeen := map[string]bool{}
-	fragments := toolFragments{}
+	var batch toolBatch
+	var terminal map[string]any
+	var toolFinish string
 
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
 	// （issue #35：同一条 SSE 消息所有帧共用一个真实 id，后台按 id 归并；此前中间帧
@@ -1015,7 +917,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			obj["model"] = o.echoModel
 		}
 		// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
-		stripToolCallNames(obj, toolCallSeen)
+		if o.validateTools == nil {
+			stripToolCallNames(obj, toolCallSeen)
+		}
 		// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，
 		// 有自己 id 的帧保持原样（不同流分裂的帧允许各自 id）。
 		if firstID == "" {
@@ -1031,17 +935,14 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				if c == nil {
 					continue
 				}
-				if o.validateTools {
-					d, _ := c["delta"].(map[string]any)
-					calls, _ := d["tool_calls"].([]any)
-					for _, v := range calls {
-						if tc, ok := v.(map[string]any); ok {
-							fragments.add(tc)
-						}
-					}
-					if fr, _ := c["finish_reason"].(string); fr != "" && fr != "length" && fr != "content_filter" && fragments.incomplete() {
-						errorSent = true
-						return writeSSE(StreamInterruptedPayload)
+				if o.validateTools != nil {
+					batch.collect(c, finishSeen || terminal != nil, len(chs), true)
+					// Hold only the call batch and its terminal: a late error can still veto it.
+					if fr, _ := c["finish_reason"].(string); fr != "" && batch.seen() {
+						toolFinish = fr
+						delete(c, "finish_reason")
+						terminal = map[string]any{"id": obj["id"], "model": obj["model"], "created": obj["created"]}
+						continue
 					}
 				}
 				// 终态记账：任何带非空 finish_reason 的帧都算「客户端已收到终态」
@@ -1053,6 +954,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		}
 		raw, err := json.Marshal(normalizeFrame(obj))
 		if err != nil {
+			if o.validateTools != nil {
+				return err
+			}
 			return writeSSE(fallback)
 		}
 		return writeSSE(string(raw))
@@ -1163,6 +1067,10 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				}
 				return n, nil
 			}
+			if o.validateTools != nil && strings.Contains(payload, `"tool_calls"`) {
+				batch.invalid = true
+				return 1, nil
+			}
 			// 非 JSON 帧：原样降级写出，不计数（与修复前一致）。留下 WARN 是因为
 			// 这是「客户端收到非协议帧」的唯一线索，静默透传时线上完全查不到。
 			if looksLikeJSON(payload) {
@@ -1175,6 +1083,14 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
 		// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
 		if _, hasErr := obj["error"]; hasErr {
+			if o.validateTools != nil && obj["choices"] != nil {
+				delete(obj, "choices")
+				clean, err := json.Marshal(obj)
+				if err != nil {
+					return 0, err
+				}
+				payload = string(clean)
+			}
 			errorSent = true
 			if werr := writeRaw(payload); werr != nil {
 				return 0, werr
@@ -1260,13 +1176,13 @@ readLoop:
 		line, err := readLine()
 		trimmed := strings.TrimRight(line, "\r\n")
 		switch {
-		case strings.HasPrefix(trimmed, "data: [DONE]"):
+		case strings.HasPrefix(trimmed, "data:") && strings.TrimSpace(trimmed[len("data:"):]) == "[DONE]":
 			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
 			// [DONE] 统一在循环结束后写出，保证恰好一个。
 			upstreamDone = true
 			break readLoop
-		case strings.HasPrefix(trimmed, "data: "):
-			payload := strings.TrimPrefix(trimmed, "data: ")
+		case strings.HasPrefix(trimmed, "data:"):
+			payload := strings.TrimSpace(trimmed[len("data:"):])
 			if headOpen {
 				// 带 error 键的帧即上游 error-passthrough 形态（判据同 writeFrame）：
 				// 它不含可用正文，换号重试对客户端无痕。
@@ -1363,6 +1279,32 @@ readLoop:
 	if err := flushText(); err != nil {
 		return err
 	}
+	if batch.seen() && terminal == nil && o.validateTools != nil {
+		o.validateTools.Rejected = true
+	}
+	if terminal != nil && !errorSent {
+		calls := batch.complete(o.validateTools, toolFinish)
+		if calls == nil && (toolFinish == "stop" || toolFinish == "tool_calls" || toolFinish == "function_call") {
+			errorSent = true
+			if err := writeSSE(StreamInterruptedPayload); err != nil {
+				return err
+			}
+		} else {
+			delta := map[string]any{}
+			if calls != nil {
+				delta["tool_calls"] = calls
+			}
+			terminal["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": toolFinish}}
+			raw, err := json.Marshal(normalizeFrame(terminal))
+			if err != nil {
+				return err
+			}
+			if err := writeSSE(string(raw)); err != nil {
+				return err
+			}
+			finishSeen = true
+		}
+	}
 	// 截断兜底：上游既没给 finish_reason，也没发 data: [DONE] 就 EOF —— 这是上游连接
 	// 说到一半断了，不是正常收尾。此前这种流只会补一个 [DONE]：chat 客户端看到「内容 +
 	// 结束」但 finish_reason 为空，responses 适配器更直接回 response.completed，Agent 侧
@@ -1372,7 +1314,7 @@ readLoop:
 	// 客户端误判成「输出额度用尽」直接收尾。
 	// 只在本层一个终态都没发过时补（否则两个终态，后一个会洗掉前一个）；
 	// 已写出 error 帧同样算终态。
-	if (!upstreamDone || len(fragments) != 0) && !finishSeen && !errorSent && validFrames > 0 {
+	if (!upstreamDone || batch.seen()) && !finishSeen && !errorSent && validFrames > 0 {
 		// 客户端自己断开时上游只是被动跟随断连，这条不是上游故障——记 WARN 会把
 		// 真正的中断盖掉（错误汇总按类别聚合，噪音会挤掉信噪比）。归因交给 handler
 		// 的 interrupted 观测（499），这里只在客户端还在等时才告警。

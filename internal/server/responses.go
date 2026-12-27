@@ -1484,7 +1484,7 @@ func (w *responsesWriter) archive(resp map[string]any, status string) {
 // in_progress 的记录占着 TTL 和 GET。
 func (w *responsesWriter) discardRecord() {
 	if w.archiving() {
-		w.store.discard(w.state.id)
+		w.store.discard(w.state.id, "in_progress")
 	}
 }
 
@@ -2293,6 +2293,9 @@ func (w *responsesWriter) emitCompleted() error {
 	// 成品先落库再发事件：客户端收到 completed 后立刻 GET 该 id 时档案必须已就位。
 	w.archive(resp, status)
 	if err := w.emit(typ, map[string]any{"response": resp}); err != nil {
+		if w.archiving() {
+			w.store.discard(w.state.id, status)
+		}
 		return err
 	}
 	w.delivery.finish = status
@@ -2702,13 +2705,12 @@ func (s *responsesStore) completeWithHistory(id string, response map[string]any,
 	s.evictLocked()
 }
 
-// discard 请求异常结束（客户端断开 / 上游错误未成形）时清掉在途档案：不能让一个
-// 永远 in_progress 的记录占着 TTL 和 GET。
-func (s *responsesStore) discard(id string) {
+// discard 清理在途档案或回滚交付失败的成品，保留抢先取消的记录。
+func (s *responsesStore) discard(id, expectedStatus string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.byID[id]
-	if !ok || rec.status != "in_progress" {
+	if !ok || rec.status != expectedStatus {
 		return
 	}
 	delete(s.byID, id)

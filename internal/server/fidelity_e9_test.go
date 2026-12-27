@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -108,7 +109,7 @@ func TestE9TerminalFlushError(t *testing.T) {
 			h.cfg.PseudoStream = pseudo
 			body := messagesBodyWithTools(msgClient)
 			if path == "/v1/responses" {
-				body = `{"model":"glm-5.2","input":"hi","stream":true}`
+				body = `{"model":"glm-5.2","input":"hi","stream":true,"store":true}`
 			}
 			w := &e9FlushFailure{ResponseRecorder: httptest.NewRecorder(), terminal: terminal}
 			tr := &requestTrace{path: path}
@@ -116,6 +117,18 @@ func TestE9TerminalFlushError(t *testing.T) {
 			h.ServeHTTP(&responseObserver{ResponseWriter: w}, r.WithContext(context.WithValue(r.Context(), requestTraceKey{}, tr)))
 			if got := tr.event(w.Code).Fidelity.ReturnedFinish; !w.failed || tr.stat == nil || got != "" {
 				t.Errorf("%s pseudo=%v flush failed=%v finish=%q", path, pseudo, w.failed, got)
+			}
+			if path == "/v1/responses" {
+				_, data, _ := strings.Cut(w.Body.String(), "event: response.created\ndata: ")
+				var created struct{ Response struct{ ID string } }
+				if err := json.NewDecoder(strings.NewReader(data)).Decode(&created); err != nil || created.Response.ID == "" {
+					t.Fatalf("missing response id: %s", w.Body)
+				}
+				get := httptest.NewRecorder()
+				h.ServeHTTP(get, httptest.NewRequest("GET", path+"/"+created.Response.ID, nil))
+				if get.Code != http.StatusNotFound {
+					t.Errorf("pseudo=%v GET after failed flush: %d %s", pseudo, get.Code, get.Body)
+				}
 			}
 		}
 	}

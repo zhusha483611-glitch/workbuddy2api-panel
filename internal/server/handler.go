@@ -1404,6 +1404,14 @@ type budgetAdmittedKey struct{}
 // 「deepseek-v4.1-flash->cn:deepseek-v4-flash」这种两端对不上的写法；域前缀在模型目录、
 // 模型锁、请求记录里本来就另有各存的字段，不属于 model_eff 的职责。
 
+func toolsForbidden(choice any) bool {
+	if obj, ok := choice.(map[string]any); ok {
+		choice = obj["type"]
+	}
+	s, _ := choice.(string)
+	return strings.EqualFold(strings.TrimSpace(s), "none")
+}
+
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if admitted, _ := r.Context().Value(budgetAdmittedKey{}).(bool); !admitted && !h.admitBudget(w) {
 		return
@@ -1447,8 +1455,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		body = shaped
 	}
 	var peek struct {
-		Stream bool   `json:"stream"`
-		Model  string `json:"model"`
+		Stream     bool   `json:"stream"`
+		Model      string `json:"model"`
+		ToolChoice any    `json:"tool_choice"`
 	}
 	_ = json.Unmarshal(body, &peek)
 	if strings.TrimSpace(peek.Model) == "" {
@@ -2070,6 +2079,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	behavior := chatBehavior(r.Context())
+	if toolsForbidden(peek.ToolChoice) {
+		// A tool ban also rules out synthetic follow-up turns, regardless of history.
+		local := *behavior
+		local.Policy &^= livecfg.ToolOnly | livecfg.Narration | livecfg.Browser | livecfg.Length | livecfg.Starved | livecfg.Markup
+		behavior = &local
+	}
 	if behavior.Policy.Allows(livecfg.Prompt) && h.cfg.PromptText != "" {
 		switch h.cfg.PromptMode {
 		case "custom":

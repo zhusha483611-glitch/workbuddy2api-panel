@@ -40,7 +40,10 @@ var ErrStreamCut = errors.New("upstream stream cut without terminal")
 //
 // Payload 是 error 帧原文（空串 = 零有效帧），供调用方按分类处置账号，并在轮转
 // 全败时把原文透传给客户端。
-type HeadVetoError struct{ Payload string }
+type HeadVetoError struct {
+	Payload   string
+	Generated bool // Preserve evidence stripped by streamErrorPayload.
+}
 
 func (e *HeadVetoError) Error() string {
 	if e.Payload == "" {
@@ -59,9 +62,10 @@ func (e *HeadVetoError) Error() string {
 // {code,msg,displayMsg} 形态经 streamErrorPayload 改写（与 writeFrame 的透出
 // 形态一致），handler 可直接用 FrameKind 分类、把原文透传给客户端。
 type StreamFrameError struct {
-	Code    int
-	Message string
-	Payload string
+	Generated bool // Even an empty aggregate may have usage or a terminal choice.
+	Code      int
+	Message   string
+	Payload   string
 }
 
 func (e *StreamFrameError) Error() string {
@@ -249,6 +253,7 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 	// 判据只认「正文/推理/工具调用全空」：只要上游真的产出过任何一项，就把内容
 	// 交给客户端（迟到错误帧最多记日志），绝不因为一个错误帧丢掉已生成的内容。
 	if frameErr != nil && empty {
+		frameErr.Generated = usage != nil || sawFinish
 		return nil, frameErr
 	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
@@ -1205,7 +1210,7 @@ readLoop:
 				}
 				if probe != nil {
 					if _, hasErr := probe["error"]; hasErr {
-						return &HeadVetoError{Payload: first}
+						return &HeadVetoError{Payload: first, Generated: probe["usage"] != nil || probe["choices"] != nil}
 					}
 					// 流内失败帧（HTTP 200 内嵌顶层 {code,msg}，无 choices；判据同
 					// writeFrame 的 StreamErrorFrame）：首帧即失败同样否决换号——否则
@@ -1213,7 +1218,7 @@ readLoop:
 					// 以「200 + error 帧」透给客户端。payload 改写成标准 error 帧后再带出，
 					// FrameKind 与末端错误映射的口径和 writeFrame 的透出形态一致。
 					if code, msg, ok := StreamErrorFrame(probe); ok {
-						return &HeadVetoError{Payload: streamErrorPayload(code, msg, first)}
+						return &HeadVetoError{Payload: streamErrorPayload(code, msg, first), Generated: probe["usage"] != nil}
 					}
 					// 无可见产出（role-only / usage-only / finish-only）：先攒着不写。
 					// 写出去就交了响应头，紧随其后的额度错误帧只能以 200 透传——

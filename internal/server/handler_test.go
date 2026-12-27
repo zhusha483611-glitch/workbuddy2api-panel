@@ -166,10 +166,13 @@ func TestChatToolMismatchFailsFastWithoutPenalty(t *testing.T) {
 // 「账号永远解不了封」（借鉴 MOONKEY0510/workbuddy_api cd35e5c）。断连也不该被归成
 // http_error 混进失败统计。
 func TestChatClientAbortNoPenalty(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	calls := 0
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			calls++
+			cancel()
 			return nil, context.Canceled // 客户端断连的表现：传输层错误（无 *upstream.Error）
 		})},
 		ChatBaseCN:    "https://fake.example",
@@ -178,8 +181,9 @@ func TestChatClientAbortNoPenalty(t *testing.T) {
 	p := testPoolWith(&auth.Auth{UID: "ca1", AccessToken: "at-ca1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up})
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
-	ctx, cancel := context.WithCancel(req.Context())
-	cancel()
+	h.ServeHTTP(httptest.NewRecorder(), req.WithContext(ctx))
+	// 已取消但请求体仍完整，也不得出站。
+	req = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
 	h.ServeHTTP(httptest.NewRecorder(), req.WithContext(ctx))
 
 	if calls != 1 {
@@ -1095,10 +1099,10 @@ func TestChatStickyFollowsFinalSuccess(t *testing.T) {
 		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
 	)
-	// 先把会话预绑定到 bad（模拟历史粘性），bad 失败、good 成功 → 绑定应切到 good。
+	// 先把会话预绑定到 bad（模拟历史粘性），bad 明确拒收、good 成功 → 绑定应切到 good。
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		if authz == "Bearer at-bad" {
-			return 500, `{"code":500}`, false
+			return 429, `{"code":429}`, false
 		}
 		return 200, sseOK, true
 	})

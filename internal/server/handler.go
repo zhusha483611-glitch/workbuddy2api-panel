@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -2277,7 +2278,13 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		resolveSticky()
 		return true
 	}
+	// 托管探测可能已经执行工具；最终请求失败也不能重放。
+	mayReplay := func() bool { return augment == nil && r.Context().Err() == nil }
 	for i := 0; i < h.cfg.MaxRotate; i++ {
+		if r.Context().Err() != nil {
+			st.outcome = reqlog.OutcomeInterrupted
+			return
+		}
 		// 6004 处理顺序锚在原请求模型，不跟着降级后的 curModel 变：链上的目标模型
 		// 通常没有自己的顺序配置，跟着 curModel 查会退回默认 account_first，把已经
 		// 进入“先换模型”的请求半路改成“先换号”。整轮只认原模型 M 的策略。
@@ -2565,7 +2572,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		// 为什么用同账号：上游判定不在账号；同号重发才能保住前缀缓存（同号 97–99%
 		// vs 换号 0–12%），也与上游「同一 credential 重发」的实现一致。
 		resendAborted := false
-		for resend := 0; resend < advisoryResendMax && isAdvisoryResponse(status, respBody); resend++ {
+		for resend := 0; mayReplay() && resend < advisoryResendMax && isAdvisoryResponse(status, respBody); resend++ {
 			// 每次被拦都是一次真实上游尝试：st.attempts / 用量视图里的重试放大要可见。
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			delay := advisoryResendBase * time.Duration(resend+1)
@@ -2594,10 +2601,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			break
 		}
 		if uerr == nil && terr != nil {
-			// 网络层抖动：只换号，不喂熔断计数（传输层错误对连续失败连坐熔断过于严苛）。
-			// 连败兜底（issue #114）：喂连败计数——连不上上游是「不知道原因的失败」，
-			// 连败 N 次临时出池，单次/偶发不罚（NoteFailures 内部达阈才动作）。
-			// 上游 client 已打 transport error 日志。
+			// 传输错误归因到出口，不代表上游未接受请求。
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			st.status = http.StatusServiceUnavailable
 			lastErr = terr
@@ -2621,6 +2625,11 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			// 而链路只断了几秒。改记出口，退避降到秒级。
 			streak := h.cfg.Pool.NoteEgressFailure(egressKey(acct), time.Now())
 			fail(acct.UID)
+			// 只认建连失败；等待响应头超时、读失败或错误文案都不能证明没发送。
+			var op *net.OpError
+			if !mayReplay() || !errors.As(terr, &op) || op.Op != "dial" {
+				break
+			}
 			if streak >= egressGiveUpStreak {
 				// 链路连续失败：换号只是把同样的等待与失败重复一遍（换不到别的
 				// 链路），快速失败让客户端按自己的节奏重试。
@@ -2645,7 +2654,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			// 它是请求/渠道级反滥用暂停，不是账号故障——不冷却、不换号、不喂连败，
 			// 直接把上游原文回 400（客户端能看到「请重新发送」并自行决定是否重试该轮）。
 			// 与 11115 / 11148 / 11101 同一哲学：同一 body 换任何账号都是同一堵墙。
-			if status == http.StatusBadRequest && upstream.IsAdvisoryBlock(string(respBody)) {
+			if isAdvisoryResponse(status, respBody) {
 				failKeepBinding(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -2672,6 +2681,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			// 健康：下一条同类请求会在同一个模型上再撞一次，限流页的推算式额度也会把
 			// 已用错记到别的模型上。反过来也不必担心冷却了「还没试过的降级目标」——
 			// applyErrorPolicy 只在收到错误之后才调用。
+			retry := mayReplay() && chatRejected(status, kind)
 			if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(string(respBody)) {
 				from := curModel
 				// 先按本轮模型罚账号/记冷却。两种策略都要做：A 在 M 上 6004，
@@ -2712,6 +2722,10 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				}
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 
+				if !retry {
+					fail(acct.UID)
+					break
+				}
 				if limitOrder == ratelimit.OrderModelFirst {
 					// 先换模型：同账号沿链换 T1/T2。v4.1→v4 这一对要先等全池
 					// 6004 冷却（poolQuotaPair），否则别的号还有免费窗口时不能
@@ -2844,6 +2858,9 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				// 「N 秒后重试」的通道级口径，在这几毫秒内换号必然撞同一堵墙，只是把同一份
 				// 排队请求多发几次（issue #125；embeddings 链路早已同口径 fail-fast）。
 				// 6021（队列满、无 retry_after）保留轮转：那是间歇空窗，换号有机会碰上。
+				if !retry {
+					break
+				}
 				if uerr.RetryAfter > 0 {
 					// 排队本身是时间问题，不是账号问题：上游明说「N 秒后再来」。此前直接把
 					// 排队甩给客户端，等于让用户立刻看到失败——ZCode 这类客户端只按 HTTP
@@ -2907,7 +2924,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			// 11102 见 issue #280：模型 id 不存在时三个号 4.1s 一字不差）
 			if kind == upstream.ErrBadParams || kind == upstream.ErrModelParamInvalid || kind == upstream.ErrEmptyContent || kind == upstream.ErrModelMissing {
 				// 11133 偶发：同号重试一次（见 paramInvalidRetried 注释）。
-				if kind == upstream.ErrModelParamInvalid && upstream.IsModelParamInvalid(string(respBody)) && !paramInvalidRetried {
+				if retry && kind == upstream.ErrModelParamInvalid && upstream.IsModelParamInvalid(string(respBody)) && !paramInvalidRetried {
 					paramInvalidRetried = true
 					log.Printf("retry: model=%s acct=%s upstream 11133 model_param_invalid（疑似偶发），%s 后同号重试一次",
 						bareModel, acct.UID, paramInvalidRetryWait)
@@ -2958,11 +2975,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, string(respBody), resetAt)
 			}
 			fail(acct.UID)
-			if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(string(respBody)) &&
-				!upstream.IsModelBusy(string(respBody)) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
-				i--
-				continue
-			}
 			// 11140 风控连坐（restrict.go）：上游判的是设备/出口而不是单个账号，换号等于
 			// 把下一个号也送进去 → 就地停手，并把这次限制喂给所属域的暂停判定。
 			if h.noteRestriction(acct, kind, string(respBody)) {
@@ -2975,8 +2987,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
 				break
 			}
-			if !rotateBackoff(i, r.Context()) {
-				break // ctx 取消：终止轮转（分类错误换号退避）
+			if !retry || !rotateBackoff(i, r.Context()) {
+				break
 			}
 			continue
 		}
@@ -3015,7 +3027,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			if errors.As(sErr, &hv) {
 				// 客户端一个字节没收到，但续写层在首帧之前可能已经跑完过一段（零输出的首段
 				// 触发了救援重发、救援段才吐出 error 帧）：那一段已经计费，照实记账。
-				bd, bc, _, bhc := billedDelta(cont.billedUsage())
+				usage := cont.billedUsage()
+				bd, bc, _, bhc := billedDelta(usage)
 				recordAttempt(acct.UID, bd, bc, bhc, attemptStarted, 0)
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
@@ -3051,8 +3064,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 						resetAt, _ := upstream.ParseRateReset(hv.Payload)
 						h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, hv.Payload, resetAt)
 					}
-					if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(hv.Payload) &&
-						!upstream.IsModelBusy(hv.Payload) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
+					retry := mayReplay() && !hv.Generated && usage == nil && !segmentGenerated(cont) && rateRejection(kind, hv.Payload)
+					if retry && !upstream.IsModelBusy(hv.Payload) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
 						i--
 						continue
 					}
@@ -3070,10 +3083,10 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 						return
 					}
 					lastErr = &upstream.Error{Kind: kind, Msg: hv.Payload}
-					log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame before first byte kind=%s payload=%s (rotating)",
-						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
+					log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame before first byte kind=%s payload=%s retry=%t",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(hv.Payload, 200), retry)
 					// 11140 风控限制与 HTTP 路径同口径：就地停手，不把下一个号也送进去。
-					if h.noteRestriction(acct, kind, hv.Payload) {
+					if h.noteRestriction(acct, kind, hv.Payload) || !retry {
 						break
 					}
 				}
@@ -3274,6 +3287,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		aggregate := func(r io.Reader) (map[string]any, error) { return validation.Aggregate(r, repair) }
 		var resp, billUsage map[string]any
 		var aerr error
+		var generated bool
 		if peek.Stream {
 			st.status = http.StatusOK
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc, budgetFloor)
@@ -3284,6 +3298,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			stopKeepalive()
 			cont.Close()
 			billUsage = cont.billedUsage()
+			generated = billUsage != nil || segmentGenerated(cont)
 			// 聚合期间 stats 看到的 usage.quota / thinking 与流式路径同口径。
 			if _, pct, resetAt, ok := stats.Quota(); ok {
 				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
@@ -3349,17 +3364,17 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 					resetAt, _ := upstream.ParseRateReset(fe.Payload)
 					h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, fe.Payload, resetAt)
 				}
-				if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(fe.Payload) &&
-					!upstream.IsModelBusy(fe.Payload) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
+				retry := mayReplay() && !generated && !fe.Generated && rateRejection(kind, fe.Payload)
+				if retry && !upstream.IsModelBusy(fe.Payload) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
 					i--
 					continue
 				}
 				lastErr = &upstream.Error{Kind: kind, Msg: fe.Payload}
-				log.Printf("WARN: [server] sync acct=%s model=%s: upstream error frame kind=%s payload=%s (rotating)",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
+				log.Printf("WARN: [server] sync acct=%s model=%s: upstream error frame kind=%s payload=%s retry=%t",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200), retry)
 				// 11140 风控限制与 HTTP / 首帧否决路径同口径：就地停手，
 				// 不把下一个号也送进去。
-				if h.noteRestriction(acct, kind, fe.Payload) {
+				if h.noteRestriction(acct, kind, fe.Payload) || !retry {
 					break
 				}
 				if !rotateBackoff(i, r.Context()) {
@@ -3381,7 +3396,14 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		// 没有 continueReader，救援在这里做——同预算关思考重发一次、重新聚合。
 		// billUsage 救援重发成功时两次调用 usage 的纯求和（记账口径，与流式 continueReader.billed
 		// 同理）：被丢弃的首个聚合体也是一次计费的上游调用。nil = 只有一次调用，按 resp 记。
-		if !peek.Stream && !validation.Rejected && behavior.Policy.Allows(livecfg.Starved) && aggregateStarved(resp) && bodyHasOutputLimit(body) {
+		canEnhance := func() bool {
+			if peek.Stream || !mayReplay() || validation.Rejected {
+				return false
+			}
+			msg, err := firstChoiceMessage(resp)
+			return err == nil && msg["refusal"] == nil
+		}
+		if behavior.Policy.Allows(livecfg.Starved) && canEnhance() && aggregateStarved(resp) && bodyHasOutputLimit(body) {
 			if rb, ok := starvedRetryBodyWithFloor(body, budgetFloor); ok {
 				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 					if resp2, e3 := aggregate(rc2); e3 == nil {
@@ -3411,7 +3433,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		}
 		// 非流式路径不会经过 continueReader。浏览器完成控制标记如果被当成
 		// 普通正文返回，Codex 会把回合直接判完成；这里做同样的单次续写保护。
-		if !peek.Stream && !validation.Rejected && behavior.Policy.Allows(livecfg.Browser) && browserCompleteAggregateText(resp) != "" {
+		if behavior.Policy.Allows(livecfg.Browser) && canEnhance() && browserCompleteAggregateText(resp) != "" {
 			declared, toolTurn := bodyToolShape(body)
 			if declared || toolTurn {
 				if rb, ok := browserCompleteRetryBody(body, resp, budgetFloor); ok {
@@ -3983,6 +4005,28 @@ func egressKey(a *auth.Auth) string {
 		realm = a.Realm()
 	}
 	return "direct:" + realm
+}
+
+// 仅在请求被明确拒收时允许重试。5xx 即使带 retry_after 也可能已生成。
+func chatRejected(status int, kind upstream.ErrKind) bool {
+	if status < 400 || status >= 500 || status == http.StatusRequestTimeout {
+		return false
+	}
+	switch kind {
+	case upstream.ErrSoftRate, upstream.ErrHardCredit, upstream.ErrSessionDead, upstream.ErrAccountFault,
+		upstream.ErrModelBlocked, upstream.ErrWafBlock, upstream.ErrUpstreamBusy, upstream.ErrModelParamInvalid:
+		return true
+	}
+	return false
+}
+
+// 首帧否决只说明下游没收到数据，增强层可能已经消费过一段。
+func segmentGenerated(c *continueReader) bool {
+	return c.seg > 0 || c.veto || c.finish != "" || c.toolSeen || c.text.Len() > 0 || c.reason.Len() > 0
+}
+
+func rateRejection(kind upstream.ErrKind, payload string) bool {
+	return kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(payload)
 }
 
 // requestErrorCodes 请求级上游错误 → 400 的 error.code：错在请求本身，同一 body 换任何账号

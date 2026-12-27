@@ -150,9 +150,8 @@ func TestChatFirstFrameRequestErrorKeepsBinding(t *testing.T) {
 	}
 }
 
-// TestChatFirstFrameNonRequestLevelErrorStillRotates 对照：不在请求级表里的首帧 error 帧
-// （code 11130 落 ErrClient）仍然换号，三个账号各打一次后才以 503 收尾——止损只针对请求本身的错误。
-func TestChatFirstFrameNonRequestLevelErrorStillRotates(t *testing.T) {
+// 未知业务错误不能证明未生成，保留 503 和真实错误，禁止换号重放。
+func TestChatFirstFrameUnknownErrorStopsRotation(t *testing.T) {
 	calls := 0
 	up := newFakeUpstream(t, func(string) (int, string, bool) {
 		calls++
@@ -167,7 +166,7 @@ func TestChatFirstFrameNonRequestLevelErrorStillRotates(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != http.StatusServiceUnavailable || calls != 3 {
-		t.Errorf("code=%d calls=%d body=%s, want 503 after 3 upstream calls", rec.Code, calls, rec.Body)
+	if rec.Code != http.StatusServiceUnavailable || calls != 1 || !strings.Contains(rec.Body.String(), "11130") {
+		t.Errorf("code=%d calls=%d body=%s, want 503 with 11130 after one upstream call", rec.Code, calls, rec.Body)
 	}
 }

@@ -111,45 +111,11 @@ func TestResponsesOrphanFunctionCallOutput(t *testing.T) {
 		return msgs
 	}
 
-	// 带图：孤儿回执必须整段保留 parts，前缀是独立 text part（图不能丢）。
-	t.Run("image_parts_kept", func(t *testing.T) {
-		m := msgsFor(`[{"type":"function_call_output","output":[
-			{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}]`)
-		if len(m) != 1 {
-			t.Fatalf("len=%d %#v", len(m), m)
+	for _, output := range []string{`[{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]`, `[{"type":"output_text","text":"done"}]`, `{"type":"output_text","text":"done"}`} {
+		if got, _, _, err := responsesToChat([]byte(`{"model":"m","input":[{"type":"function_call_output","output":` + output + `}]}`)); err == nil || got != nil {
+			t.Errorf("orphan output promoted: %s", got)
 		}
-		msg := m[0].(map[string]any)
-		if msg["role"] != "user" {
-			t.Fatalf("role=%v", msg["role"])
-		}
-		parts, ok := msg["content"].([]any)
-		if !ok || len(parts) != 2 {
-			t.Fatalf("content=%#v", msg["content"])
-		}
-		if p0 := parts[0].(map[string]any); !strings.HasPrefix(asString(p0["text"]), "[Message from another task") {
-			t.Fatalf("prefix part=%v", p0)
-		}
-		p1 := parts[1].(map[string]any)
-		if p1["type"] != "image_url" {
-			t.Fatalf("image part=%v", p1)
-		}
-	})
-
-	t.Run("text_only_flattens", func(t *testing.T) {
-		m := msgsFor(`[{"type":"function_call_output","output":[{"type":"output_text","text":"done"}]}]`)
-		msg := m[0].(map[string]any)
-		if msg["role"] != "user" || !strings.Contains(asString(msg["content"]), "done") {
-			t.Fatalf("got=%v", msg)
-		}
-	})
-
-	t.Run("dict_output_serialized", func(t *testing.T) {
-		m := msgsFor(`[{"type":"function_call_output","output":{"type":"output_text","text":"done"}}]`)
-		msg := m[0].(map[string]any)
-		if msg["role"] != "user" || !strings.Contains(asString(msg["content"]), "done") {
-			t.Fatalf("got=%v", msg)
-		}
-	})
+	}
 
 	// 有 call_id：仍是标准工具结果，一行不许变。
 	t.Run("with_call_id_unchanged", func(t *testing.T) {
@@ -965,7 +931,8 @@ func TestResponsesToolContractDetails(t *testing.T) {
 
 	// ② 重名不丢弃 + 双向映射。
 	src := []byte(`{"model":"m","stream":true,"tool_choice":"read_file","input":[` +
-		`{"type":"function_call","call_id":"c0","name":"read_file","namespace":"codex_app","arguments":"{}"}],` +
+		`{"type":"function_call","call_id":"c0","name":"read_file","namespace":"codex_app","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"c0","output":"ok"}],` +
 		`"tools":[` +
 		`{"type":"function","name":"read_file","description":"top","parameters":{"type":"object"}},` +
 		`{"type":"namespace","name":"codex_app","tools":[{"name":"read_file","description":"in ns","parameters":{"type":"object"}}]}` +
@@ -1223,82 +1190,33 @@ func TestResponsesFlatNameAndFixupItem(t *testing.T) {
 	(*responsesMeta)(nil).fixupItem(empty) // nil meta
 }
 
-// Responses→Chat：工具结果里的图片必须活下来，且只能落在紧随工具消息之后的合成 user
-// 消息里 —— Chat 的 tool 消息不许带图（OpenAI 直接 400）；插早一步会打断
-// assistant.tool_calls 与 tool 消息的配对（并行工具调用判 11148）。
-// 改前：asContentString 只读 text part，Codex 的 view_image 把图放在
-// function_call_output.output 数组里 → 图整块静默丢掉，模型看不到图照上下文编答案。
-func TestResponsesToolOutputImagesMoveToUserMessage(t *testing.T) {
-	msgsFor := func(input string) []any {
+func TestResponsesToolImagesNeverBecomeUserMessages(t *testing.T) {
+	reject := func(input string) {
 		t.Helper()
-		got, _, _, err := responsesToChat([]byte(`{"model":"m","input":` + input + `}`))
-		if err != nil {
-			t.Fatal(err)
+		if got, _, _, err := responsesToChat([]byte(`{"model":"m","input":` + input + `}`)); err == nil || got != nil {
+			t.Fatalf("promoted tool image: %s", got)
 		}
-		var obj map[string]any
-		if err := json.Unmarshal(got, &obj); err != nil {
-			t.Fatal(err)
-		}
-		msgs, _ := obj["messages"].([]any)
-		return msgs
 	}
 	img := `{"type":"input_image","image_url":"data:image/png;base64,QUJD"}`
 
-	// 单轮：tool 消息只留正文，图落在紧随其后的 user 消息
-	m := msgsFor(`[{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
+	reject(`[{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
 		{"type":"function_call_output","call_id":"c1","output":[
 			{"type":"input_text","text":"shot"},` + img + `]}]`)
-	if len(m) != 3 {
-		t.Fatalf("len=%d %#v", len(m), m)
-	}
-	if tool := m[1].(map[string]any); tool["role"] != "tool" || asString(tool["content"]) != "shot" {
-		t.Fatalf("tool msg=%v", tool)
-	}
-	um := m[2].(map[string]any)
-	parts, _ := um["content"].([]any)
-	if um["role"] != "user" || len(parts) != 2 {
-		t.Fatalf("user msg=%v", um)
-	}
-	if p0 := parts[0].(map[string]any); asString(p0["text"]) != toolImagePlaceholder {
-		t.Fatalf("占位正文=%v", p0)
-	}
-	iu, _ := parts[1].(map[string]any)["image_url"].(map[string]any)
-	if asString(iu["url"]) != "data:image/png;base64,QUJD" {
-		t.Fatalf("image part=%v", parts[1])
-	}
-
-	// 两轮：上一轮的图必须先于下一轮 assistant 落地，且不能插进 assistant↔tool 之间
-	m = msgsFor(`[{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
+	reject(`[{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
 		{"type":"function_call_output","call_id":"c1","output":[` + img + `]},
 		{"type":"function_call","call_id":"c2","name":"Bash","arguments":"{}"},
 		{"type":"function_call_output","call_id":"c2","output":[{"type":"input_text","text":"ok"}]}]`)
-	var roles []string
-	for _, x := range m {
-		roles = append(roles, asString(x.(map[string]any)["role"]))
-	}
-	if want := "assistant,tool,user,assistant,tool"; strings.Join(roles, ",") != want {
-		t.Fatalf("roles=%v want=%s", roles, want)
-	}
-
-	// 并行工具调用：assistant 一条带两个 tool_calls，两条结果必须紧挨着 ——
-	// 图不许插进 c1 与 c2 之间（后面的 tool_call_id 会失去应答）。判据挂在
-	// 「非工具结果项」上，不是挂在 flush() 里。
-	m = msgsFor(`[{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
+	reject(`[{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
 		{"type":"function_call","call_id":"c2","name":"Bash","arguments":"{}"},
 		{"type":"function_call_output","call_id":"c1","output":[` + img + `]},
 		{"type":"function_call_output","call_id":"c2","output":[{"type":"input_text","text":"ok"}]}]`)
-	roles = roles[:0]
-	for _, x := range m {
-		roles = append(roles, asString(x.(map[string]any)["role"]))
-	}
-	if want := "assistant,tool,tool,user"; strings.Join(roles, ",") != want {
-		t.Fatalf("并行工具调用被图片插断：roles=%v want=%s %#v", roles, want, m)
-	}
-
-	// 纯文本不受影响：不留空 user 消息、正文照旧合并
-	m = msgsFor(`[{"type":"function_call","call_id":"c1","name":"Bash","arguments":"{}"},
+	got, _, _, err := responsesToChat([]byte(`{"model":"m","input":[{"type":"function_call","call_id":"c1","name":"Bash","arguments":"{}"},
 		{"type":"function_call_output","call_id":"c1","output":[
-			{"type":"output_text","text":"a"},{"type":"output_text","text":"b"}]}]`)
+			{"type":"output_text","text":"a"},{"type":"output_text","text":"b"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := reqBody(t, string(got))["messages"].([]any)
 	if len(m) != 2 || asString(m[1].(map[string]any)["content"]) != "ab" {
 		t.Fatalf("纯文本=%#v", m)
 	}
@@ -1319,6 +1237,7 @@ func TestResponsesStoreChainReplay(t *testing.T) {
 	}, "completed")
 	s.begin(&storedResponse{id: "resp_b", prevID: "resp_a", model: "m", input: userMsg("next")})
 
+	s.complete("resp_b", map[string]any{"output": []any{}}, "completed")
 	hist, size, ok := s.history("resp_b")
 	if !ok || len(hist) != 3 || size <= 0 {
 		t.Fatalf("history ok=%v len=%d size=%d，want 上一轮 input/output + 本轮 input", ok, len(hist), size)
@@ -1464,7 +1383,7 @@ func TestResponsesBeginRejectsOversizedInput(t *testing.T) {
 	})}); !ok {
 		t.Fatal("正常尺寸应登记成功")
 	}
-	if _, _, ok := s.history("resp_small"); !ok {
+	if _, ok := s.inputItems("resp_small"); !ok {
 		t.Fatal("已登记的 id 应查得到历史")
 	}
 }

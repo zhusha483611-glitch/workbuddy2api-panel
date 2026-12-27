@@ -13,8 +13,8 @@ package upstream
 
 import "strings"
 
-// validChatHistory checks the original order without repairing, removing or inventing turns.
-func validChatHistory(messages []any) bool {
+// ValidChatHistory checks the original order without repairing, removing or inventing turns.
+func ValidChatHistory(messages []any) bool {
 	seen := make(map[string]bool) // true while this call still needs its result
 	pending := 0
 	for _, raw := range messages {

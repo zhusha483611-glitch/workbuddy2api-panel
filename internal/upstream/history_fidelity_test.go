@@ -42,7 +42,7 @@ func TestFidelityHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			before, _ := json.Marshal(msgs)
-			if validChatHistory(msgs) != tc.valid {
+			if ValidChatHistory(msgs) != tc.valid {
 				t.Errorf("expected valid=%t", tc.valid)
 			}
 			after, _ := json.Marshal(msgs)

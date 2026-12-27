@@ -165,8 +165,7 @@ func TestResponsesReasoningChatShaped(t *testing.T) {
 	}
 }
 
-// TestResponsesReasoningStaleBoundary 过期思考不跨 user 边界泄漏：reasoning 后紧跟新的
-// user 消息（无 assistant 落点），该段思考就地丢弃，不挂到后续轮次。
+// 无归属的思考不能丢弃或跨轮挂到新回答。
 func TestResponsesReasoningStaleBoundary(t *testing.T) {
 	items := []any{
 		map[string]any{"role": "user", "content": "第一轮"},
@@ -176,12 +175,8 @@ func TestResponsesReasoningStaleBoundary(t *testing.T) {
 		map[string]any{"type": "message", "role": "assistant", "content": "新回答"},
 	}
 	out := convertInputItems(items, nil)
-	if len(out) != 3 {
-		t.Fatalf("消息数不对：%v", out)
-	}
-	role, reasoning, _ := reasoningTestCall(t, out[2])
-	if role != "assistant" || reasoning != "" {
-		t.Fatalf("过期思考跨边界泄漏：role=%s reasoning=%q", role, reasoning)
+	if out != nil {
+		t.Fatalf("过期思考跨边界泄漏：%v", out)
 	}
 }
 
@@ -204,8 +199,7 @@ func TestResponsesReasoningTrailing(t *testing.T) {
 	}
 }
 
-// TestResponsesReasoningCompaction compaction 项解码为 system 交接摘要：标准形态
-// base64(JSON {"v":1,"summary":...})；解不开时保原文；空内容不造消息。
+// Chat 没有 compaction 角色，拒绝整轮，不把外部数据升为 system。
 func TestResponsesReasoningCompaction(t *testing.T) {
 	enc := base64.StdEncoding.EncodeToString([]byte(`{"v":1,"summary":"前情提要：改了三个文件"}`))
 	items := []any{
@@ -213,34 +207,22 @@ func TestResponsesReasoningCompaction(t *testing.T) {
 		map[string]any{"role": "user", "content": "继续"},
 	}
 	out := convertInputItems(items, nil)
-	if len(out) != 2 {
-		t.Fatalf("compaction 应解码成一条 system 消息：%v", out)
+	if out != nil {
+		t.Fatalf("compaction promoted: %v", out)
 	}
-	sys, _ := out[0].(map[string]any)
-	if sys["role"] != "system" {
-		t.Fatalf("compaction 摘要应是 system 消息：%v", out[0])
-	}
-	if content, _ := sys["content"].(string); !strings.Contains(content, "前情提要：改了三个文件") ||
-		!strings.HasPrefix(content, "Summary of the earlier conversation (context checkpoint):") {
-		t.Fatalf("compaction 摘要内容错误：%q", content)
-	}
-	// 解码失败（非 base64 的纯文本）：保留原文，不丢摘要。
 	out = convertInputItems([]any{
 		map[string]any{"type": "context_compaction", "encrypted_content": "纯文本摘要"},
 		map[string]any{"role": "user", "content": "继续"},
 	}, nil)
-	if len(out) != 2 {
-		t.Fatalf("纯文本摘要被丢弃：%v", out)
-	}
-	if content, _ := out[0].(map[string]any)["content"].(string); !strings.Contains(content, "纯文本摘要") {
-		t.Fatalf("解码失败应保原文：%v", out[0])
+	if out != nil {
+		t.Fatalf("plain summary promoted: %v", out)
 	}
 	// 空内容：不造空消息。
 	out = convertInputItems([]any{
 		map[string]any{"type": "compaction_summary", "encrypted_content": "  "},
 		map[string]any{"role": "user", "content": "继续"},
 	}, nil)
-	if len(out) != 1 {
+	if out != nil {
 		t.Fatalf("空 compaction 不应生成消息：%v", out)
 	}
 }

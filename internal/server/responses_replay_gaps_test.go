@@ -115,14 +115,12 @@ func TestResponsesReplaySkipsHostedToolItems(t *testing.T) {
 			map[string]any{"type": "mcp_call", "id": "mcp_1", "server_label": "s", "name": "t", "arguments": "{}", "output": "x"},
 			map[string]any{"type": "function_call_output", "call_id": "c2", "output": "二"},
 		}, nil)
-		if got := replayRoles(out); got != "user,assistant,tool,tool,user" {
-			t.Fatalf("角色序列 %s：图片被插进了并行 tool 结果之间（出站 %v）", got, out)
+		if out != nil {
+			t.Fatalf("unsupported tool history: %v", out)
 		}
 	})
 
 	t.Run("compaction 是前瞻边界", func(t *testing.T) {
-		// compaction 在主循环里清空暂存思考，前瞻也要把它当边界：其前的思考归前一条
-		// assistant，而不是暂存后被 compaction 清掉。
 		out := convertInputItems([]any{
 			map[string]any{"role": "user", "content": "问"},
 			map[string]any{"type": "message", "role": "assistant", "content": "答"},
@@ -130,22 +128,19 @@ func TestResponsesReplaySkipsHostedToolItems(t *testing.T) {
 			map[string]any{"type": "compaction", "encrypted_content": "前情提要 已改完"},
 			map[string]any{"type": "message", "role": "assistant", "content": "再答"},
 		}, nil)
-		if _, reasoning, _ := reasoningTestCall(t, out[1]); reasoning != "先查再画" {
-			t.Fatalf("compaction 前的思考丢了：%v", out)
+		if out != nil {
+			t.Fatalf("compaction must not be promoted: %v", out)
 		}
 	})
 
-	t.Run("带内容的未知项照旧送达", func(t *testing.T) {
+	t.Run("带内容的未知项不可冒充用户", func(t *testing.T) {
 		out := convertInputItems([]any{map[string]any{"type": "future_note", "content": "保留我"}}, nil)
-		if len(out) != 1 || out[0].(map[string]any)["content"] != "保留我" {
-			t.Fatalf("带内容的未知项被丢：%v", out)
+		if out != nil {
+			t.Fatalf("unknown item was promoted: %v", out)
 		}
 	})
 }
 
-// TestResponsesReplayCompactionNeverInjectsBlob compaction 交接摘要的兜底：真实的
-// encrypted_content 是密文（URL-safe base64、标准 base64 都有），解不出摘要时不能把
-// 密文当成摘要塞给上游；解出的摘要为空不造消息；纯文本摘要有长度上限。
 func TestResponsesReplayCompactionNeverInjectsBlob(t *testing.T) {
 	for _, tc := range []struct{ name, enc string }{
 		{"URL-safe 密文", "gAAAAABnX2_pQ-" + strings.Repeat("Zm9vYmFyYmF6_-", 64)},
@@ -157,7 +152,7 @@ func TestResponsesReplayCompactionNeverInjectsBlob(t *testing.T) {
 				map[string]any{"type": "compaction", "encrypted_content": tc.enc},
 				map[string]any{"role": "user", "content": "继续"},
 			}, nil)
-			if len(out) != 1 {
+			if out != nil {
 				t.Fatalf("不该生成交接摘要：%v", out)
 			}
 		})
@@ -168,12 +163,8 @@ func TestResponsesReplayCompactionNeverInjectsBlob(t *testing.T) {
 			map[string]any{"type": "compaction", "encrypted_content": long},
 			map[string]any{"role": "user", "content": "继续"},
 		}, nil)
-		if len(out) != 2 {
-			t.Fatalf("纯文本摘要被丢：%d 条", len(out))
-		}
-		content := asString(out[0].(map[string]any)["content"])
-		if len(content) > compactionSummaryMax+256 || !strings.Contains(content, "改了 a.go") {
-			t.Fatalf("纯文本摘要没有封顶：%d 字节", len(content))
+		if out != nil {
+			t.Fatal("摘要不得截断或变成指令")
 		}
 	})
 }

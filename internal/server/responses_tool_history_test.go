@@ -59,6 +59,12 @@ func TestResponsesToolHistoryDoesNotMergeAcrossTurnBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			out := convertInputItems(items, nil)
+			if tc.name == "opaque compaction" {
+				if out != nil {
+					t.Fatalf("unrepresentable history: %v", out)
+				}
+				return
+			}
 			if len(out) != 2 || out[0].(map[string]any)["tool_calls"] != nil {
 				t.Fatalf("merged calls across %s: %v", tc.name, out)
 			}

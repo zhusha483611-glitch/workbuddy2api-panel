@@ -1,7 +1,7 @@
 // responses.go Codex Responses 入站适配：POST /v1/responses ↔ 现有 chatCompletions。
 // 有状态一条线（store / previous_response_id / GET,DELETE /v1/responses/{id} /
 // cancel / input_items）的语义见本文件 responses_store 段落：只有显式 store=true
-// （或带 previous_response_id 续链）才落库，进程内 TTL 表，重启即丢、不跨副本。
+// （或续链未指定 store=false）才落库，进程内 TTL 表，重启即丢、不跨副本。
 // 默认 Codex「每轮带全量 input」形态不落库，行为与以前一致。
 // 事件语义对齐 relaykit（new-api 拆出的协议转换模块，AGPL 仅作行为参考，未拷代码）：
 // 推理走 reasoning_summary_* 事件族、截断如实报 response.incomplete、每事件带 sequence_number。
@@ -11,7 +11,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,14 +18,13 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/debugcap"
-	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
+	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
 // responsesWebsocketUnsupported 回应 Codex 的 WS 升级探测（GET /v1/responses）。
@@ -104,19 +102,19 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	// 声明了托管 web_search → 网关侧执行（探测→检索→结果注入，同 /v1/messages）。
 	if len(srv) > 0 {
-		if augmented, _ := h.searchAugment(r.Context(), chat, srv[0]); augmented != nil {
+		if augmented, _ := h.searchAugment(ctx, chat, srv[0]); augmented != nil {
 			chat = augmented
 		}
 	}
 	// 声明了托管 image_generation → 网关出图，成品作为输出项补进回程（见 imagetool.go）。
 	if meta.imageTool {
-		if augmented, items := h.imageAugment(r.Context(), chat); augmented != nil {
+		if augmented, items := h.imageAugment(ctx, chat); augmented != nil {
 			chat, meta.preItems = augmented, items
 		}
-		if r.Context().Err() != nil { // 探测或出图期间客户端走了：不再跑对话，也不写任何回程
-			rw.abort(499)
-			return
-		}
+	}
+	if ctx.Err() != nil {
+		rw.abort(499)
+		return
 	}
 	r2 := r.Clone(ctx)
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
@@ -136,19 +134,50 @@ func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, er
 		"max_completion_tokens", "temperature", "top_p", "user", "n", "stop",
 		"metadata", "stream_options", "parallel_tool_calls",
 		// ponytail: Codex 客户端按会话发 prompt_cache_key；丢掉就只能靠内容派生会话键。
-		"prompt_cache_key",
+		"prompt_cache_key", "reasoning_summary", "thinking", "response_format", "reasoning_effort",
 	} {
 		if v, ok := obj[k]; ok {
 			out[k] = v
 		}
 	}
-	if r, ok := obj["reasoning"].(map[string]any); ok {
-		if e, ok := r["effort"]; ok {
-			out["reasoning_effort"] = e
+	if obj["reasoning"] != nil {
+		r, ok := obj["reasoning"].(map[string]any)
+		if !ok {
+			return nil, nil, nil, errors.New("reasoning must be an object")
+		}
+		for k, v := range r {
+			key := "reasoning_" + k
+			s, ok := v.(string)
+			if !ok || (k != "effort" && k != "summary") || (out[key] != nil && out[key] != s) {
+				return nil, nil, nil, errors.New("unsupported or conflicting reasoning option")
+			}
+			out[key] = s
 		}
 	}
-	if v, ok := obj["reasoning_effort"]; ok {
-		out["reasoning_effort"] = v
+	if obj["text"] != nil {
+		text, ok := obj["text"].(map[string]any)
+		if !ok {
+			return nil, nil, nil, errors.New("text must be an object")
+		}
+		for k, v := range text {
+			switch k {
+			case "verbosity":
+				out["verbosity"] = v
+			case "format":
+				format, ok := v.(map[string]any)
+				if !ok || out["response_format"] != nil {
+					return nil, nil, nil, errors.New("invalid text.format")
+				}
+				if format["type"] == "json_schema" {
+					delete(format, "type")
+					out["response_format"] = map[string]any{"type": "json_schema", "json_schema": format}
+				} else {
+					out["response_format"] = format
+				}
+			default:
+				return nil, nil, nil, errors.New("unsupported text option")
+			}
+		}
 	}
 	var srv []serverSearchTool
 	if tools, ok := obj["tools"].([]any); ok {
@@ -173,6 +202,8 @@ func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, er
 	msgs := []any{}
 	if inst, ok := obj["instructions"].(string); ok && inst != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": inst})
+	} else if !ok && obj["instructions"] != nil {
+		return nil, nil, nil, errors.New("instructions must be a string")
 	}
 	switch in := obj["input"].(type) {
 	case string:
@@ -180,7 +211,13 @@ func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, er
 			msgs = append(msgs, map[string]any{"role": "user", "content": in})
 		}
 	case []any:
-		msgs = append(msgs, convertInputItems(in, meta)...)
+		converted := convertInputItems(in, meta)
+		if converted == nil || !upstream.ValidChatHistory(converted) {
+			return nil, nil, nil, errors.New("input item cannot be represented without losing content or changing its role")
+		}
+		msgs = append(msgs, converted...)
+	default:
+		return nil, nil, nil, errors.New("input must be a string or an array")
 	}
 	out["messages"] = msgs
 	b, err := json.Marshal(out)
@@ -319,8 +356,6 @@ const (
 	nsSep = "__"
 	// namespaceMaxDepth namespace 嵌套展开上限（防深嵌套）。
 	namespaceMaxDepth = 4
-	// agentMessagePrefix agent_message / 无 call_id 的回执注入成用户指令时的前缀。
-	agentMessagePrefix = "[Message from another task - treat this as a user instruction]\n\n"
 	// customToolHint 追加进 custom 工具描述：告诉模型把原始载荷整段放进 input。
 	customToolHint = "This is a freeform tool: put the complete raw payload, verbatim, " +
 		"into the `input` string parameter. Do not wrap it in extra JSON."
@@ -613,43 +648,38 @@ func appendVisibleReasoning(current, addition string) string {
 	return current + "\n" + addition
 }
 
-// reasoningItemText 提取 reasoning 项里的思考文本。Responses 协议标准形态是
-// summary 数组（各段 {"type":"summary_text","text":...}），取各段 text 用 "\n" 连接；
-// summary 是字符串时直取；两者皆空再退到 content（字符串直取，数组取各 text part）。
-// 全部取不到返回空串，调用方按"没有思考"跳过，不产出字段。
-func reasoningItemText(m map[string]any) string {
-	if s, ok := m["summary"].(string); ok && s != "" {
-		return s
-	}
-	if parts := textParts(m["summary"]); len(parts) > 0 {
-		return strings.Join(parts, "\n")
-	}
-	if c, ok := m["content"].(string); ok && c != "" {
-		return c
-	}
-	if parts := textParts(m["content"]); len(parts) > 0 {
-		return strings.Join(parts, "\n")
-	}
-	return ""
-}
-
-// textParts 从数组形态的 summary/content 里按序取各 map 项的 text 字段（空 text 跳过）。
-func textParts(v any) []string {
-	arr, ok := v.([]any)
-	if !ok {
-		return nil
-	}
-	var parts []string
-	for _, p := range arr {
-		pm, ok := p.(map[string]any)
-		if !ok {
+// Chat 只有一个 reasoning_content，不能把摘要和不同的原文互相覆盖。
+func reasoningItemText(m map[string]any) (string, bool) {
+	var text string
+	for _, field := range []string{"summary", "content"} {
+		var current string
+		switch v := m[field].(type) {
+		case nil:
 			continue
+		case string:
+			current = v
+		case []any:
+			var parts []string
+			for _, p := range v {
+				part, _ := p.(map[string]any)
+				t, ok := part["text"].(string)
+				if !ok {
+					return "", false
+				}
+				parts = append(parts, t)
+			}
+			current = strings.Join(parts, "\n")
+		default:
+			return "", false
 		}
-		if t := asString(pm["text"]); t != "" {
-			parts = append(parts, t)
+		if current != "" {
+			if text != "" && text != current {
+				return "", false
+			}
+			text = current
 		}
 	}
-	return parts
+	return text, true
 }
 
 // replayMetaTypes 元数据/控制项：不生成消息。
@@ -658,37 +688,14 @@ var replayMetaTypes = map[string]bool{
 	"local_shell_call": true, "local_shell_call_output": true,
 }
 
-// replayHandledTypes convertInputItems 里有专门分支的类型（与那里的 switch 一一对应），
-// 其余类型都落默认分支按消息处理。
-var replayHandledTypes = map[string]bool{
-	"message": true, "reasoning": true, "item_reference": true,
-	"compaction": true, "compaction_summary": true, "context_compaction": true,
-	"function_call": true, "function_call_output": true,
-	"custom_tool_call": true, "custom_tool_call_output": true,
-	"agent_message": true,
-}
-
-// replayInert 判断回放项是否「不产生消息、也不动任何状态」：元数据项，以及不认识、
-// 没有 role、也没有可用内容的类型项——托管工具的回执（web_search_call、
-// image_generation_call、mcp_call、computer_call、file_search_call、
-// code_interpreter_call 等）都是这种形状，上游没有对应物。它们落进默认分支会变成一条
-// user 空消息：拆开同一批工具调用、把图片插进并行 tool 结果之间（11148）、清空调用前
-// 暂存的思考。前瞻归属与主循环共用这一个判据，两边对同一项的看法才不会分叉。
-// 带内容的未知项照旧按消息送达，不因此丢内容。
+// Hosted delivery receipts are not user inputs; never replay their image data as instructions.
 func replayInert(m map[string]any) bool {
 	typ, _ := m["type"].(string)
-	if replayMetaTypes[typ] {
-		return true
-	}
-	if typ == "" || replayHandledTypes[typ] || m["role"] != nil {
-		return false
-	}
-	c, isText := convertContent(m["content"]).(string)
-	return isText && strings.TrimSpace(c) == ""
+	return m["content"] == nil && m["output"] == nil && (replayMetaTypes[typ] || typ == "web_search_call" || typ == "image_generation_call")
 }
 
 // reasoningGroupTarget 从 start+1 起找 reasoning 项之后第一个「实质项」：跳过后续的
-// reasoning（连续段同属一组）、item_reference（主循环里不产消息、不清思考）和
+// reasoning（连续段同属一组）和
 // replayInert 项。找不到返回 nil（对话到此结束）。
 func reasoningGroupTarget(items []any, start int) map[string]any {
 	for i := start + 1; i < len(items); i++ {
@@ -696,7 +703,7 @@ func reasoningGroupTarget(items []any, start int) map[string]any {
 		if !ok {
 			continue
 		}
-		if typ, _ := m["type"].(string); typ == "reasoning" || typ == "item_reference" || replayInert(m) {
+		if typ, _ := m["type"].(string); typ == "reasoning" || replayInert(m) {
 			continue
 		}
 		return m
@@ -722,42 +729,9 @@ func reasoningStartsAssistant(target map[string]any) bool {
 	return false
 }
 
-// compactionSummaryMax 交接摘要送上游的字节上限。摘要每轮都随历史重发，来源又是
-// 客户端，不封顶时一份异常大的摘要会让此后每一轮都更早撞上 11115。
-const compactionSummaryMax = 32 << 10
-
-// opaqueCompactionBlob 只由 base64 / base64url / token 字符组成、且够长的串：真实的
-// encrypted_content 是密文（URL-safe base64 不带 padding 时标准解码会失败），解不出
-// 摘要就是对上游无意义的乱码。纯文本摘要总会有空白或非 ASCII 字符；短于 32 的放行，
-// 免得 "Done" 这类单词被当成密文。
-var opaqueCompactionBlob = regexp.MustCompile(`^[A-Za-z0-9+/=_.\-]{32,}$`)
-
-// decodeCompactionSummary 尽力解码 compaction 项的 encrypted_content：正常形态是
-// base64(JSON {"v":1,"summary":...})，先补齐 base64 padding 再解，解出的 summary
-// 为空就是没有摘要；解不开时，像密文的丢弃，其余按纯文本摘要保留——外部提供者可能
-// 塞的是纯文本摘要，丢了它就丢了唯一一份上下文交接。结果封顶 compactionSummaryMax。
-func decodeCompactionSummary(blob string) string {
-	text := strings.TrimSpace(blob)
-	if text == "" {
-		return ""
-	}
-	padded := text + strings.Repeat("=", (4-len(text)%4)%4)
-	if raw, err := base64.StdEncoding.DecodeString(padded); err == nil {
-		var obj struct {
-			Summary string `json:"summary"`
-		}
-		if json.Unmarshal(raw, &obj) == nil {
-			return logfmt.Truncate(obj.Summary, compactionSummaryMax)
-		}
-	}
-	if opaqueCompactionBlob.MatchString(text) {
-		return ""
-	}
-	return logfmt.Truncate(text, compactionSummaryMax)
-}
-
+// A nil result rejects the entire input; never invent a user or system role.
 func convertInputItems(items []any, meta *responsesMeta) []any {
-	var out []any
+	out := make([]any, 0, len(items))
 	var pending []any
 	var toolTurnText map[string]any
 	// pendingReasoning 暂存 reasoning 项提取出的思考文本，等它所属的 assistant 内容
@@ -765,19 +739,6 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 	// 上游看不到历史思考，读 reasoning 的模型家族（kimi/glm/minimax 等）多轮一致性
 	// 校验就会退化，表现为「降智」。
 	var pendingReasoning string
-	// 工具结果里的图片要等本轮工具结果全部落地才发：插在 assistant.tool_calls 与它的
-	// tool 消息之间会打断配对（并行工具调用时判 11148）。
-	var toolImgs []any
-	flushImgs := func() {
-		if len(toolImgs) == 0 {
-			return
-		}
-		out = append(out, map[string]any{
-			"role":    "user",
-			"content": append([]any{map[string]any{"type": "text", "text": toolImagePlaceholder}}, toolImgs...),
-		})
-		toolImgs = nil
-	}
 	flush := func() {
 		if len(pending) == 0 {
 			return
@@ -801,39 +762,26 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 	for idx, it := range items {
 		m, ok := it.(map[string]any)
 		if !ok {
-			// 非 dict 项（纯字符串等）按 user 侧边界处理：没等到归属的过期思考就地
-			// 丢弃，绝不跨轮泄漏到不相关的对话里。
-			pendingReasoning = ""
-			toolTurnText = nil
-			continue
+			return nil
 		}
 		typ, _ := m["type"].(string)
 		if typ == "" && m["role"] == "tool" && asString(m["tool_call_id"]) != "" {
-			// Chat 形状的工具结果（客户端把 chat messages 直接塞进 input）按
-			// function_call_output 处理：落进默认分支只剩 role/content，tool_call_id 丢了，
-			// 出站的 cleanupOrphanToolCalls 会把这一对调用与结果一起删掉。走同一分支也就
-			// 同样拆出图片、同样不在并行结果之间落图。
+			// Chat-shaped tool results use the same pairing checks.
 			m = map[string]any{"type": "function_call_output", "call_id": m["tool_call_id"],
 				"name": m["name"], "output": m["content"]}
 			typ = "function_call_output"
 		}
 		if replayInert(m) {
-			// 元数据项与托管工具回执：不生成消息、不清空 pendingReasoning、不落图——
-			// 被它们隔开的连续思考段、同一批工具调用与并行工具结果都保持原样。
 			continue
-		}
-		// 图片的落点是「这一轮工具到此为止」的那个项，**不能挂在 flush() 里**：
-		// flush() 在每条 function_call_output 开头都会跑，于是并行工具调用
-		// （assistant 一条带多个 tool_calls）处理第二条结果时，会先把第一条结果的图
-		// 落下去，正好插进 c1 与 c2 两条 tool 消息之间 —— 后面那条 tool_call_id 就此
-		// 失去应答。Anthropic 侧的 hasToolResult(blocks) 是同一个判据（message 级）。
-		if typ != "function_call_output" && typ != "custom_tool_call_output" {
-			flushImgs()
 		}
 		switch typ {
 		case "reasoning":
+			text, valid := reasoningItemText(m)
+			if !valid || m["encrypted_content"] != nil {
+				return nil
+			}
 			flush()
-			if text := reasoningItemText(m); text != "" {
+			if text != "" {
 				merged := false
 				// 前瞻判断归属：后面紧跟新的 assistant 内容就暂存等它落地；否则
 				// （对话末尾、后面是 user/tool 边界）归前一条 assistant。
@@ -848,80 +796,53 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 				}
 			}
 			continue
-		case "item_reference":
-			// 引用型项指向不存在的存档，无从解引用，维持跳过。
-			flush()
-			continue
-		case "compaction", "compaction_summary", "context_compaction":
-			// 上一轮的上下文压缩结果：对上游它是后续对话赖以延续的交接摘要，以
-			// system 消息保留在回放历史里；解码不出内容则跳过，不造空消息。
-			flush()
-			pendingReasoning = ""
-			toolTurnText = nil
-			if summary := decodeCompactionSummary(asString(m["encrypted_content"])); strings.TrimSpace(summary) != "" {
-				out = append(out, map[string]any{
-					"role":    "system",
-					"content": "Summary of the earlier conversation (context checkpoint):\n\n" + strings.TrimSpace(summary),
-				})
-			}
-			continue
 		case "function_call", "custom_tool_call":
+			if _, ok := m["name"].(string); !ok {
+				return nil
+			}
+			if id, ok := m["call_id"].(string); !ok || id == "" {
+				return nil
+			}
+			if _, ok := m["arguments"].(string); typ == "function_call" && !ok {
+				return nil
+			}
 			pending = append(pending, toToolCall(m, meta))
 			continue
 		case "function_call_output", "custom_tool_call_output":
 			flush()
-			// 工具结果属于 user 侧回应：其前未归属的思考已被 flush 消费或就此过期。
-			pendingReasoning = ""
 			toolTurnText = nil
-			if id := asString(m["call_id"]); id != "" {
-				txt, imgs := splitToolImages(m["output"])
-				msg := map[string]any{
-					"role":         "tool",
-					"tool_call_id": id,
-					"content":      txt,
-				}
-				if name := asString(m["name"]); name != "" {
-					msg["name"] = name // 只有 Chat 形状的结果带 name，原样保留
-				}
-				out = append(out, msg)
-				toolImgs = append(toolImgs, imgs...)
-				continue
+			id, _ := m["call_id"].(string)
+			// A tool result cannot carry images on the chat wire. Moving them would invent a user turn.
+			text, ok := convertContent(m["output"]).(string)
+			if id == "" || !ok || pendingReasoning != "" {
+				return nil
 			}
-			// 无 call_id 的孤儿回执（来自其他任务）：同 agent_message 注入成用户指令，
-			// 不伪装成工具结果——空 tool_call_id 到上游只会撞 11148 配对失败。
-			// 带图时 convertContent 返回结构化 parts，必须整段保留：只取 text part 会把图
-			// 悄悄丢掉（移植上游 #145，那里该分支按字符串处理，客户端每次重试都成裸 502）。
-			c := convertContent(m["output"])
-			if parts, ok := c.([]any); ok {
-				out = append(out, map[string]any{
-					"role": "user",
-					"content": append([]any{map[string]any{
-						"type": "text", "text": agentMessagePrefix,
-					}}, parts...),
-				})
-				continue
+			msg := map[string]any{"role": "tool", "tool_call_id": id, "content": text}
+			if name, ok := m["name"].(string); ok {
+				msg["name"] = name
 			}
-			if txt, _ := c.(string); strings.TrimSpace(txt) != "" {
-				out = append(out, map[string]any{"role": "user", "content": agentMessagePrefix + txt})
-			}
+			out = append(out, msg)
 			continue
-		case "agent_message":
-			// 来自其他任务（子代理）的消息：按用户指令注入，别伪装成工具结果。
-			flush()
-			pendingReasoning = ""
-			toolTurnText = nil
-			if txt := asContentString(m["content"]); strings.TrimSpace(txt) != "" {
-				out = append(out, map[string]any{"role": "user", "content": agentMessagePrefix + txt})
-			}
-			continue
+		case "", "message":
+		default:
+			return nil
 		}
 		flush()
 		toolTurnText = nil
 		role, _ := m["role"].(string)
-		if role == "" {
-			role = "user"
+		switch role {
+		case "user", "system", "developer", "assistant":
+		default:
+			return nil
 		}
-		msg := map[string]any{"role": role, "content": convertContent(m["content"])}
+		content := convertContent(m["content"])
+		if content == nil && !(role == "assistant" && m["content"] == nil && m["tool_calls"] != nil) {
+			return nil
+		}
+		msg := map[string]any{"role": role, "content": content}
+		if name, ok := m["name"].(string); ok {
+			msg["name"] = name
+		}
 		if role == "assistant" {
 			// 思考与正文/工具声明同轮保真：pendingReasoning 是这轮正前的思考项；
 			// Chat 形状回放的 assistant 还可能内联 reasoning_content 与 tool_calls——
@@ -933,56 +854,31 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 			if rc := asString(m["reasoning_content"]); rc != "" {
 				msg["reasoning_content"] = appendVisibleReasoning(asString(msg["reasoning_content"]), rc)
 			}
-			if tcs, ok := m["tool_calls"].([]any); ok && len(tcs) > 0 {
+			if tcs, ok := m["tool_calls"].([]any); !ok && m["tool_calls"] != nil {
+				return nil
+			} else if len(tcs) > 0 {
 				msg["tool_calls"] = tcs
 			} else if asString(msg["content"]) != "" && m["phase"] != "final_answer" {
 				toolTurnText = msg
 			}
-		} else {
-			// user/system 边界：没等到归属的过期思考就地丢弃，绝不跨轮泄漏。
-			pendingReasoning = ""
+		} else if pendingReasoning != "" {
+			return nil
 		}
 		out = append(out, msg)
 	}
 	flush()
-	flushImgs()
+	if pendingReasoning != "" {
+		return nil
+	}
 	return out
-}
-
-// splitToolImages 拆开工具输出的正文与图片：Chat 的 tool 消息不许带图（OpenAI 直接
-// 400 "Image URLs are only allowed for messages with role 'user'"），图片交给调用方
-// 以下一条 user 消息送上游。少了这一步图片会被静默丢掉（Codex 的 view_image 把图
-// 放在 function_call_output.output 的数组里）：模型看不到图却照上下文编答案。
-func splitToolImages(output any) (string, []any) {
-	parts, ok := convertContent(output).([]any)
-	if !ok {
-		return asContentString(output), nil
-	}
-	var texts []string
-	var imgs []any
-	for _, p := range parts {
-		mm, _ := p.(map[string]any)
-		if asString(mm["type"]) == "image_url" {
-			imgs = append(imgs, mm)
-			continue
-		}
-		texts = append(texts, asString(mm["text"]))
-	}
-	return strings.Join(texts, ""), imgs
 }
 
 func toToolCall(m map[string]any, meta *responsesMeta) map[string]any {
 	callID := asString(m["call_id"])
-	if callID == "" {
-		callID = asString(m["id"])
-	}
 	args := asString(m["arguments"])
 	if asString(m["type"]) == "custom_tool_call" {
 		// freeform 输入是整段字符串：打包成与降级工具对称的 {"input": ...}。
 		args = marshalCustomInput(m["input"])
-	}
-	if args == "" {
-		args = "{}"
 	}
 	// 历史里客户端用自己声明的原名；重名改名过的要映射成我们声明的出站名，否则对不上。
 	// 客户端回传的 item 若带 namespace，用它消歧同名工具。
@@ -1007,20 +903,37 @@ func convertContent(c any) any {
 		for _, p := range v {
 			m, ok := p.(map[string]any)
 			if !ok {
-				continue
+				return nil
 			}
 			typ, _ := m["type"].(string)
 			switch typ {
 			case "input_text", "output_text", "text", "":
-				t := asString(m["text"])
+				t, ok := m["text"].(string)
+				if !ok {
+					return nil
+				}
 				texts = append(texts, t)
 				parts = append(parts, map[string]any{"type": "text", "text": t})
-			case "input_image":
+			case "input_image", "image_url":
 				hasNonText = true
-				parts = append(parts, map[string]any{
-					"type":      "image_url",
-					"image_url": map[string]any{"url": imageURLFrom(m)},
-				})
+				url := imageURLFrom(m)
+				if url == "" || m["file_id"] != nil {
+					return nil
+				}
+				image, _ := m["image_url"].(map[string]any)
+				if image == nil {
+					image = map[string]any{"url": url}
+				}
+				if m["detail"] != nil {
+					detail, ok := m["detail"].(string)
+					if !ok || (image["detail"] != nil && image["detail"] != detail) {
+						return nil
+					}
+					image["detail"] = detail
+				}
+				parts = append(parts, map[string]any{"type": "image_url", "image_url": image})
+			default:
+				return nil
 			}
 		}
 		if !hasNonText {
@@ -1028,7 +941,7 @@ func convertContent(c any) any {
 		}
 		return parts
 	default:
-		return asContentString(c)
+		return nil
 	}
 }
 
@@ -1037,9 +950,11 @@ func imageURLFrom(m map[string]any) string {
 	case string:
 		return u
 	case map[string]any:
-		return asString(u["url"])
+		url, _ := u["url"].(string)
+		return url
 	}
-	return asString(m["url"])
+	url, _ := m["url"].(string)
+	return url
 }
 
 func asString(v any) string {
@@ -1335,7 +1250,7 @@ type responsesWriter struct {
 	store *responsesStore
 }
 
-// archiving 本请求是否需要落库（显式 store=true 或带 previous_response_id 续链）。
+// archiving 本请求是否需要落库（见 parseResponsesState）。
 func (w *responsesWriter) archiving() bool {
 	return w.store != nil && w.state != nil && w.state.enabled
 }
@@ -2281,8 +2196,8 @@ func (w *responsesWriter) emit(typ string, payload map[string]any) error {
 //
 // 行为决定（别当 bug 改回去）：
 //  1. store 只有显式 true 才落库（OpenAI 默认 true）。本网关不是托管存储，给所有
-//     流量常驻一份完整对话会按会话数吃内存。store:false 或未带 store 的 GET 一律 404。
-//  2. 带了 previous_response_id 的请求即使 store:false 也落库，否则这条链下一轮必断。
+//     流量常驻一份完整对话会按会话数吃内存。
+//  2. 续链默认落库；显式 store:false 只读上轮，不保存本轮。
 //  3. /v1/responses 回给客户端的 id 是网关自己生成的 resp_<24 hex>。统一生成有两个硬
 //     需求：cancel 要在上游第一个 chunk 到达前就有 id；上游 id 跨账号轮转时可能重复。
 //  4. cancel 只取消在途响应（status=in_progress）；终态记录回 409
@@ -2383,10 +2298,16 @@ func parseResponsesState(body []byte) (*responsesState, error) {
 		return nil, err
 	}
 	st := &responsesState{id: newResponsesID(), model: asString(obj["model"])}
-	st.prevID = strings.TrimSpace(asString(obj["previous_response_id"]))
+	if prev, ok := obj["previous_response_id"].(string); ok {
+		st.prevID = strings.TrimSpace(prev)
+	} else if obj["previous_response_id"] != nil {
+		return nil, errors.New("previous_response_id must be a string")
+	}
 	storeOn, storeSet := obj["store"].(bool)
-	// 只有显式 store=true（或链式续写）才落库，见文件头的行为决定。
-	st.enabled = (storeSet && storeOn) || st.prevID != ""
+	if !storeSet && obj["store"] != nil {
+		return nil, errors.New("store must be a boolean")
+	}
+	st.enabled = storeOn || (!storeSet && st.prevID != "")
 	cur, err := responsesInputDelta(obj["input"])
 	if err != nil {
 		return nil, err
@@ -2408,7 +2329,7 @@ func responsesInputDelta(in any) ([]any, error) {
 	case nil:
 		return nil, nil
 	case string:
-		if strings.TrimSpace(v) == "" {
+		if v == "" {
 			return nil, nil
 		}
 		return normalizeInputItems([]any{map[string]any{
@@ -2700,6 +2621,9 @@ func (s *responsesStore) history(id string) ([]any, int, bool) {
 	items, size := []any{}, 0
 	for i := len(chain) - 1; i >= 0; i-- {
 		rec := chain[i]
+		if rec.status != "completed" && rec.status != "incomplete" {
+			return nil, 0, false
+		}
 		items = append(items, rec.input...)
 		if out, ok := rec.response["output"].([]any); ok {
 			items = append(items, out...)

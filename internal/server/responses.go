@@ -255,7 +255,7 @@ func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, er
 				}
 				n, err := strconv.Atoi(asString(v))
 				_, num := v.(json.Number)
-				if key != "max_uses" || image || !num || err != nil || n <= 0 {
+				if key != "max_uses" || image || !num || err != nil || n <= 0 || (n > webSearchMaxUses && !meta.forbidden) {
 					return nil, nil, nil, errors.New("unsupported hosted tool option")
 				}
 				srv[0].MaxUses = n
@@ -868,6 +868,9 @@ func reasoningStartsAssistant(target map[string]any) bool {
 // A nil result rejects the entire input; never invent a user or system role.
 func convertInputItems(items []any, meta *responsesMeta) []any {
 	out := make([]any, 0, len(items))
+	// Validate the original identity before Chat flattens namespaces and custom calls.
+	type callIdentity struct{ resultType, name, namespace, wireName string }
+	calls := make(map[string]callIdentity)
 	var pending []any
 	var toolTurnText map[string]any
 	// pendingReasoning 暂存 reasoning 项提取出的思考文本，等它所属的 assistant 内容
@@ -904,7 +907,7 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 		if typ == "" && m["role"] == "tool" && asString(m["tool_call_id"]) != "" {
 			// Chat-shaped tool results use the same pairing checks.
 			m = map[string]any{"type": "function_call_output", "call_id": m["tool_call_id"],
-				"name": m["name"], "output": m["content"]}
+				"name": m["name"], "namespace": m["namespace"], "output": m["content"]}
 			typ = "function_call_output"
 		}
 		if replayInert(m) {
@@ -959,6 +962,8 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 					return nil
 				}
 			}
+			name := asString(m["name"])
+			calls[asString(m["call_id"])] = callIdentity{typ + "_output", name, ns, meta.flatName(name, ns)}
 			pending = append(pending, toToolCall(m, meta))
 			continue
 		case "function_call_output", "custom_tool_call_output":
@@ -967,16 +972,16 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 			id, _ := m["call_id"].(string)
 			// A tool result cannot carry images on the chat wire. Moving them would invent a user turn.
 			text, ok := convertContent(m["output"]).(string)
-			if id == "" || !ok || pendingReasoning != "" {
+			call := calls[id]
+			if id == "" || !ok || pendingReasoning != "" || typ != call.resultType ||
+				(m["name"] != nil && m["name"] != call.name) ||
+				(m["namespace"] != nil && m["namespace"] != call.namespace) {
 				return nil
 			}
+			delete(calls, id)
 			msg := map[string]any{"role": "tool", "tool_call_id": id, "content": text}
-			if name, ok := m["name"].(string); ok {
-				name = meta.flatName(name, asString(m["namespace"]))
-				if name == "" {
-					return nil
-				}
-				msg["name"] = name
+			if m["name"] != nil {
+				msg["name"] = call.wireName
 			}
 			out = append(out, msg)
 			continue
@@ -1014,6 +1019,12 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 			if tcs, ok := m["tool_calls"].([]any); !ok && m["tool_calls"] != nil {
 				return nil
 			} else if len(tcs) > 0 {
+				for _, raw := range tcs {
+					tc, _ := raw.(map[string]any)
+					fn, _ := tc["function"].(map[string]any)
+					name, _ := fn["name"].(string)
+					calls[asString(tc["id"])] = callIdentity{"function_call_output", name, "", name}
+				}
 				msg["tool_calls"] = tcs
 			} else if asString(msg["content"]) != "" && m["phase"] != "final_answer" {
 				toolTurnText = msg
@@ -2726,13 +2737,23 @@ func (s *responsesStore) history(id string) ([]any, int, bool) {
 		items = append(items, rec.input...)
 		items = append(items, rec.hosted...)
 		if out, ok := rec.response["output"].([]any); ok {
+			var hasReasoning, hasAssistant bool
 			for _, raw := range out {
 				// Truncated calls are diagnostic shells, never replayable assistant actions.
 				item, _ := raw.(map[string]any)
 				if item["status"] == "incomplete" && (item["type"] == "function_call" || item["type"] == "custom_tool_call") {
 					continue
 				}
+				if item["type"] == "reasoning" {
+					text, valid := reasoningItemText(item)
+					hasReasoning = hasReasoning || (valid && text != "")
+				}
+				hasAssistant = hasAssistant || reasoningStartsAssistant(item)
 				items = append(items, raw)
+			}
+			// Only archived model output proves an independent reasoning-only turn.
+			if hasReasoning && !hasAssistant {
+				items = append(items, map[string]any{"role": "assistant", "content": ""})
 			}
 		}
 		size += rec.size

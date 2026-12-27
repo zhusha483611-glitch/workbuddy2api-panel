@@ -9,6 +9,61 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 )
 
+func TestResponsesD5Pair(t *testing.T) {
+	const custom = `{"type":"custom_tool_call","call_id":"c","name":"x","namespace":"a","input":"data"}`
+	const fn = `{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}`
+	const chat = `{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}`
+	const prefix = `{"tools":[{"type":"namespace","name":"a","tools":[{"type":"custom","name":"x"}]},{"type":"namespace","name":"b","tools":[{"type":"custom","name":"x"}]}],"input":[`
+	for _, tc := range []struct {
+		call, result string
+		valid        bool
+	}{
+		{custom, `"type":"function_call_output"`, false},
+		{fn, `"type":"custom_tool_call_output"`, false},
+		{fn, `"type":"function_call_output","name":"other"`, false},
+		{custom, `"type":"custom_tool_call_output","name":"x","namespace":"b"`, false},
+		{custom, `"type":"custom_tool_call_output","namespace":"b"`, false},
+		{custom, `"type":"custom_tool_call_output"`, true},
+		{custom, `"type":"custom_tool_call_output","name":"x"`, true},
+		{fn, `"type":"function_call_output"`, true},
+		{chat, `"role":"tool","tool_call_id":"c","content":"ok","name":"f"`, true},
+		{chat, `"role":"tool","tool_call_id":"c","content":"ok","name":"other"`, false},
+	} {
+		result := tc.result
+		if !strings.HasPrefix(result, `"role"`) {
+			result += `,"call_id":"c","output":"ok"`
+		}
+		if _, _, _, err := responsesToChat([]byte(prefix + tc.call + `,{` + result + `}]}`)); (err == nil) != tc.valid {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestResponsesD5ReasoningReplay(t *testing.T) {
+	if _, _, _, err := responsesToChat([]byte(`{"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"untrusted"}]},{"role":"user","content":"next"}]}`)); err == nil {
+		t.Fatal("promoted input reasoning")
+	}
+	frames := `data: {"id":"r","choices":[{"index":0,"delta":{"reasoning_content":"thought"}}]}` + "\n\n" + `data: {"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n"
+	h, calls := fidelityHandler(t, true, frames, sseOK)
+	s := fidelityPost(t, h, "/v1/responses", `{"model":"glm-5.2","input":"hi","stream":true,"store":true}`)
+	if len(h.respStore.byID) != 1 || !strings.Contains(s, "response.incomplete") {
+		t.Fatal(s)
+	}
+	for id, rec := range h.respStore.byID {
+		if rec.status != "incomplete" {
+			t.Fatal(rec.status)
+		}
+		fidelityPost(t, h, "/v1/responses", `{"model":"glm-5.2","previous_response_id":"`+id+`","input":"next","store":false}`)
+		if len(*calls) != 2 {
+			t.Fatal(*calls)
+		}
+		msgs := reqBody(t, (*calls)[1])["messages"].([]any)
+		if len(msgs) != 3 || msgs[1].(map[string]any)["role"] != "assistant" || msgs[1].(map[string]any)["reasoning_content"] != "thought" || msgs[2].(map[string]any)["content"] != "next" {
+			t.Fatal(msgs)
+		}
+	}
+}
+
 func TestResponsesD5Gate(t *testing.T) {
 	const search = `{"type":"web_search"}`
 	const image = `{"type":"image_generation"}`
@@ -22,6 +77,8 @@ func TestResponsesD5Gate(t *testing.T) {
 		{search + `,{"type":"function","name":"x"}`, "", livecfg.HostedSearch, 0},
 		{`{"type":"custom","name":"apply_patch","description":"Apply a patch","format":{"type":"grammar","definition":"start: patch"}}`, "", 0, 0},
 		{`{"type":"web_search","max_uses":0}`, "", livecfg.HostedSearch, 0},
+		{`{"type":"web_search","max_uses":4}`, "", livecfg.HostedSearch, 0},
+		{`{"type":"web_search","max_uses":4}`, `"none"`, livecfg.HostedSearch, 1},
 		{`{"type":"web_search_preview","filters":{}}`, "", livecfg.HostedSearch, 0},
 		{`{"type":"image_generation","size":"auto"}`, "", livecfg.HostedImage, 0},
 		{search, `"required"`, livecfg.HostedSearch, 0}, {image, `{"type":"image_generation"}`, livecfg.HostedImage, 0},

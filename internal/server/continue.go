@@ -109,6 +109,7 @@ type continueReader struct {
 	clientIP string
 	meta     upstream.ChatMeta
 	grants   livecfg.Policy
+	tools    rescueTools
 
 	cur io.ReadCloser
 	br  *bufio.Reader
@@ -251,6 +252,14 @@ func newContinueReaderWithFloor(ctx context.Context, up *upstream.Client, acct *
 		}
 	}
 	if r.grants != 0 {
+		var allowed bool
+		r.tools, allowed = rescueToolScope(body)
+		if !allowed {
+			r.grants = 0
+		} else if len(r.tools.names) == 0 {
+			// Don't hide a browser marker when no retry is permitted.
+			r.grants &^= livecfg.Browser
+		}
 		r.limitSet, r.limit = bodyOutputLimit(body)
 	}
 	r.openCtx, r.stopOpen = context.WithCancel(ctx)

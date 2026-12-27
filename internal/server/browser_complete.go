@@ -134,8 +134,7 @@ func (r *continueReader) tryBrowserCompleteRescue() bool {
 		return r.skip("browser_complete", "segment_cap")
 	}
 
-	declared, toolTurn := bodyToolShape(r.body)
-	if !declared && !toolTurn {
+	if len(r.tools.names) == 0 {
 		return r.skip("browser_complete", "no_tool_context")
 	}
 	body, err := r.continuationBodyWithNudge(browserCompleteNudge)
@@ -189,6 +188,9 @@ func browserCompleteAggregateText(resp map[string]any) string {
 // continuation instruction. It is used by the non-streaming aggregate path,
 // where continueReader is not in the call chain.
 func browserCompleteRetryBody(body []byte, resp map[string]any, budgetFloor int64) ([]byte, bool) {
+	if declared, _ := bodyToolShape(body); !declared {
+		return nil, false
+	}
 	var obj map[string]any
 	if json.Unmarshal(body, &obj) != nil {
 		return nil, false

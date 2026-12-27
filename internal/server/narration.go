@@ -368,33 +368,87 @@ func narrationTailSuspends(text string) bool {
 	return true
 }
 
-// bodyToolShape 请求体是否「工具类请求」：声明了工具、且历史里有工具轮。
-//
-// 两个条件缺一不可：
-//   - 只声明工具不够——角色扮演/闲聊客户端常常把一堆工具挂上去却只用纯文本回答
-//     （线上取证 40 条样本里 20 条是这种），它们的「以冒号收尾」是正常文风；
-//   - 有工具轮说明这是一条 agent 会话：模型本来就该在这一步调工具或继续写。
-//
-// 解析失败按「不是工具请求」处理（不救），宁可少救不可救错。
+// 历史只能缩小救援范围，不能授权。只认本轮声明与结构化选择的交集。
+type rescueTools struct {
+	names             map[string]bool
+	parallel, history bool
+}
+
 func bodyToolShape(body []byte) (declared, toolTurn bool) {
+	scope, _ := rescueToolScope(body)
+	return len(scope.names) > 0, scope.history
+}
+
+func rescueToolScope(body []byte) (rescueTools, bool) {
 	var obj struct {
-		Tools []any `json:"tools"`
-		Msgs  []struct {
+		Choice   any   `json:"tool_choice"`
+		Parallel *bool `json:"parallel_tool_calls"`
+		Tools    []struct {
+			Type     string `json:"type"`
+			Name     string `json:"name"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
+		Msgs []struct {
 			Role       string `json:"role"`
 			ToolCallID string `json:"tool_call_id"`
 			ToolCalls  []any  `json:"tool_calls"`
 		} `json:"messages"`
 	}
-	if json.Unmarshal(body, &obj) != nil {
-		return false, false
+	if json.Unmarshal(body, &obj) != nil || toolsForbidden(obj.Choice) {
+		return rescueTools{}, false
 	}
-	declared = len(obj.Tools) > 0
-	for _, m := range obj.Msgs {
-		if m.Role == "tool" || m.ToolCallID != "" || len(m.ToolCalls) > 0 {
-			return declared, true
+	var named string
+	switch c := obj.Choice.(type) {
+	case nil:
+	case string:
+		if c != "auto" && c != "required" {
+			named = c
+			if named == "" {
+				return rescueTools{}, false
+			}
+		}
+	case map[string]any:
+		switch c["type"] {
+		case "auto", "required":
+		case "function":
+			named, _ = c["name"].(string)
+			if fn, ok := c["function"].(map[string]any); ok {
+				named, _ = fn["name"].(string)
+			}
+			if named == "" {
+				return rescueTools{}, false
+			}
+		default:
+			return rescueTools{}, false
+		}
+	default:
+		return rescueTools{}, false
+	}
+	scope := rescueTools{names: make(map[string]bool), parallel: obj.Parallel == nil || *obj.Parallel}
+	for _, tool := range obj.Tools {
+		if tool.Type != "function" && tool.Type != "" {
+			continue
+		}
+		name := tool.Function.Name
+		if name == "" {
+			name = tool.Name
+		}
+		if strings.TrimSpace(name) != "" && (named == "" || name == named) {
+			scope.names[name] = true
 		}
 	}
-	return declared, false
+	if len(scope.names) == 0 {
+		return rescueTools{}, named == ""
+	}
+	for _, m := range obj.Msgs {
+		if m.Role == "tool" || m.ToolCallID != "" || len(m.ToolCalls) > 0 {
+			scope.history = true
+			break
+		}
+	}
+	return scope, true
 }
 
 // narrationMaxRescues 每个请求最多救几次预告式收尾。
@@ -486,8 +540,7 @@ func (r *continueReader) tryNarrationRetry() bool {
 	if bodyDeclaresUserDeliveryTool(r.body) {
 		return r.skip("narration", "user_delivery_tool")
 	}
-	declared, toolTurn := bodyToolShape(r.body)
-	if !declared || !toolTurn {
+	if !r.tools.history {
 		return r.skip("narration", "no_tool_history")
 	}
 	nudge := narrationNudge

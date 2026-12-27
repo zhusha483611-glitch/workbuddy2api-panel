@@ -258,8 +258,7 @@ func (r *continueReader) tryToolOnlyRescue() bool {
 	if bodyDeclaresUserDeliveryTool(r.body) {
 		return r.skip("toolonly", "user_delivery_tool")
 	}
-	declared, toolTurn := bodyToolShape(r.body)
-	if !declared || !toolTurn {
+	if !r.tools.history {
 		return r.skip("toolonly", "no_tool_history")
 	}
 	if !lastMessageIsToolResult(r.body) {
@@ -330,8 +329,20 @@ func (r *continueReader) toolOnlyFrame(payload string) {
 	}
 	keep := false
 	if chs, ok := obj["choices"].([]any); ok && len(chs) > 0 {
+		if len(chs) != 1 {
+			r.toolOnlyFailed = true
+			return
+		}
 		if c, ok := chs[0].(map[string]any); ok {
+			if idx, ok := c["index"]; c["message"] != nil || (ok && idx != float64(0)) {
+				r.toolOnlyFailed = true
+				return
+			}
 			if d, ok := c["delta"].(map[string]any); ok {
+				if d["function_call"] != nil {
+					r.toolOnlyFailed = true
+					return
+				}
 				delete(d, "content")
 				delete(d, "reasoning_content")
 				delete(d, "reasoning")
@@ -384,7 +395,7 @@ func (r *continueReader) settleToolOnly(sawDone bool) bool {
 	case !sawDone || (r.finish != "tool_calls" && r.finish != "stop"):
 		reason = "续写段未正常收尾（finish=" + r.finish + "）"
 	case !r.toolCallsComplete():
-		reason = "续写段的工具调用不完整"
+		reason = "续写段的工具调用不完整或未获授权"
 	default:
 		if name, dup := r.duplicatesLastExecutedCall(); dup {
 			reason = "续写段要重发上一次的调用（" + name + "）"
@@ -409,10 +420,13 @@ func (r *continueReader) settleToolOnly(sawDone bool) bool {
 	return false
 }
 
-// toolCallsComplete 续写段里每个工具调用都有名字、参数是空或完整的 JSON。
+// 所有分片拼齐后按本轮权限整批裁决，不交付部分调用。
 func (r *continueReader) toolCallsComplete() bool {
+	if !r.tools.parallel && len(r.toolCallNames) > 1 {
+		return false
+	}
 	for idx, name := range r.toolCallNames {
-		if strings.TrimSpace(name) == "" {
+		if !r.tools.names[name] {
 			return false
 		}
 		if a := strings.TrimSpace(r.toolCallArgs[idx]); a != "" && !json.Valid([]byte(a)) {
@@ -422,32 +436,33 @@ func (r *continueReader) toolCallsComplete() bool {
 	return true
 }
 
-// captureToolCallDeltas 累积「只采纳工具调用」段里的工具调用分片：name 与 arguments
-// 都是分多个 chunk 到达的，必须按 index 拼起来才能与历史做过比较。
+// 下游流式取首个非空 name，聚合取最后一个；同一 index 改名时不能安全采纳。
 func (r *continueReader) captureToolCallDeltas(tcs []any) {
 	if r.toolCallNames == nil {
 		r.toolCallNames = map[int]string{}
 		r.toolCallArgs = map[int]string{}
 	}
 	for _, raw := range tcs {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		idx := 0
-		if v, ok := m["index"].(float64); ok {
-			idx = int(v)
-		}
+		m, _ := raw.(map[string]any)
+		v, validIndex := m["index"].(float64)
+		idx := int(v)
 		fn, ok := m["function"].(map[string]any)
-		if !ok {
-			continue
+		if !ok || !validIndex || idx < 0 || float64(idx) != v || (m["type"] != nil && m["type"] != "function") {
+			r.toolOnlyFailed = true
+			return
 		}
-		if s, ok := fn["name"].(string); ok {
-			r.toolCallNames[idx] += s
+		name, nameOK := fn["name"].(string)
+		args, argsOK := fn["arguments"].(string)
+		prev, seen := r.toolCallNames[idx]
+		if (fn["name"] != nil && !nameOK) || (fn["arguments"] != nil && !argsOK) ||
+			(seen && m["id"] != nil) || (prev != "" && name != "" && prev != name) {
+			r.toolOnlyFailed = true
+			return
 		}
-		if s, ok := fn["arguments"].(string); ok {
-			r.toolCallArgs[idx] += s
+		if prev == "" {
+			r.toolCallNames[idx] = name
 		}
+		r.toolCallArgs[idx] += args
 	}
 }
 

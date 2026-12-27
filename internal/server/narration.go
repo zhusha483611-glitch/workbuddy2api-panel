@@ -462,7 +462,7 @@ const narrationMaxRescues = 2
 //
 // 与另外两条救援的分工：
 //   - tryStarvedRetry：本轮正文 0B（思考吃光/思考完直接收尾）；
-//   - canContinue：finish_reason=length（撞长度上限）或无 finish 的断流；
+//   - canContinue：finish_reason=length（撞长度上限）；
 //   - 这里：finish_reason=stop，正文有内容，但停在预告句上。
 //
 // 返回 true 表示已换到新段继续读，调用方直接 return。
@@ -557,7 +557,7 @@ func (r *continueReader) tryNarrationRetry() bool {
 	r.narrationTextAt = r.text.Len()
 	noteRescue("narration")
 	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
-	return r.openSegmentAsync(switchNarration, body, func(rc io.ReadCloser) {
+	return r.openSegmentAsync(body, func(rc io.ReadCloser) {
 		r.seg++
 		r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
 		r.finish, r.tail = "", nil

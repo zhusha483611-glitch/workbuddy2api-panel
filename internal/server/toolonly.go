@@ -281,7 +281,7 @@ func (r *continueReader) tryToolOnlyRescue() bool {
 	// 首段的终态帧先存起来：续写段如果只给正文，要原样回放这一份。
 	r.origFinish, r.origTail = r.finish, r.tail
 	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
-	return r.openSegmentAsync(switchToolOnly, body, func(rc io.ReadCloser) {
+	return r.openSegmentAsync(body, func(rc io.ReadCloser) {
 		r.seg++
 		r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
 		r.finish, r.tail = "", nil
@@ -351,8 +351,8 @@ func (r *continueReader) toolOnlyFrame(payload string) {
 					keep = true
 				}
 			}
+			r.observeChoice(c)
 			if fr, ok := c["finish_reason"].(string); ok && fr != "" {
-				r.finish = fr
 				keep = true
 			}
 		}
@@ -388,8 +388,8 @@ func (r *continueReader) settleToolOnly(sawDone bool) bool {
 	r.toolCallBuf = nil
 	reason := ""
 	switch {
-	case r.toolOnlyFailed:
-		reason = "续写段报错或含非法帧"
+	case r.toolOnlyFailed || r.veto:
+		reason = "续写段报错、拒绝或含非法帧"
 	case len(r.toolCallNames) == 0:
 		reason = "续写段没有工具调用"
 	case !sawDone || (r.finish != "tool_calls" && r.finish != "stop"):

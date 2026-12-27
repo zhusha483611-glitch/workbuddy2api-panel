@@ -442,6 +442,8 @@ func TestToolOnlySettleRules(t *testing.T) {
 			finish("tool_calls") + "data: [DONE]\n\n", true, "顺便解释", "tool_calls"},
 		{"length 截断的工具调用", toolOnlyCallFrame + finish("length") + "data: [DONE]\n\n", false, "call_8", "stop"},
 		{"断流（无 finish 无 DONE）", toolOnlyCallFrame, false, "call_8", "stop"},
+		{"拒绝", toolOnlyCallFrame + `data: {"choices":[{"index":0,"delta":{"refusal":"denied"}}]}` + "\n\n" + finish("tool_calls") + "data: [DONE]\n\n", false, "call_8", "stop"},
+		{"冲突终态", toolOnlyCallFrame + finish("content_filter") + finish("tool_calls") + "data: [DONE]\n\n", false, "call_8", "stop"},
 		{"error 帧", toolOnlyCallFrame +
 			`data: {"error":{"message":"upstream boom","type":"server_error"}}` + "\n\n" + "data: [DONE]\n\n", false, "upstream boom", "stop"},
 		{"非法 JSON 帧", `data: {not json 泄漏片段` + "\n\n" + finish("stop") + "data: [DONE]\n\n", false, "泄漏片段", "stop"},

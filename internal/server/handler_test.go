@@ -3305,9 +3305,7 @@ func TestPseudoStreamRejectsReplayOnCut(t *testing.T) {
 	}
 }
 
-// TestPseudoStreamOffKeepsCutAsErrorFrame 开关关闭时仍走原透传路径：同一个断流照旧
-// 补终态、不换号（客户端因此会撞同一账号），只是终态从 finish_reason=length 换成
-// error 帧（issue #418）。
+// 真流断流只补错误帧，不重试、不换号。
 func TestPseudoStreamOffKeepsCutAsErrorFrame(t *testing.T) {
 	cut := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"
 	calls := 0
@@ -3330,8 +3328,7 @@ func TestPseudoStreamOffKeepsCutAsErrorFrame(t *testing.T) {
 		t.Fatalf("开关关闭时应照旧把断流补成 error 帧:\n%s", body)
 	}
 	requireOneTerminal(t, body)
-	if calls != 2 {
-		// 断流盲重试：同一账号再打一次（这正是伪流式要避免的），不是换号。
-		t.Fatalf("上游调用 %d 次，应为 2（同账号盲重试一次，不换号）", calls)
+	if calls != 1 {
+		t.Fatalf("断流上游调用 %d 次，应为 1", calls)
 	}
 }

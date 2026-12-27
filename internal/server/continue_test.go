@@ -191,11 +191,8 @@ func TestContinueReaderExplicitLimitNoContinue(t *testing.T) {
 	}
 }
 
-// TestContinueReaderMainSegCutBlindRetry 主段断流（有正文、无 finish、无 [DONE]）也做
-// 一次盲重试：断流不是「请求本身失败」——它已经产出过内容，重试请求体把已收内容作为
-// assistant 前缀（幂等不重复），客户端因此看到的是接续而不是半截回合。线上实测这是
-// Codex「莫名中断、要手动继续」的主因。
-func TestContinueReaderMainSegCutBlindRetry(t *testing.T) {
+// 主段已产出正文也不代表重试幂等：原样交付已收内容并报告断流。
+func TestContinueReaderMainSegCutNoRetry(t *testing.T) {
 	cut := `data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n" +
 		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"半截正文"}}]}` + "\n\n"
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) { return 200, testSeg2Text })
@@ -206,25 +203,18 @@ func TestContinueReaderMainSegCutBlindRetry(t *testing.T) {
 		t.Fatalf("read: %v", err)
 	}
 	s := string(out)
-	if len(*reqs) != 1 {
-		t.Fatalf("主段断流应发一次盲重试，got=%d", len(*reqs))
+	if len(*reqs) != 0 || strings.Contains(s, "继续") || strings.Contains(s, `"finish_reason"`) {
+		t.Fatalf("主段断流不得续写，got=%d: %s", len(*reqs), s)
 	}
-	if !strings.Contains((*reqs)[0], "半截正文") {
-		t.Fatalf("重试请求应携带已收内容（幂等不重复）:\n%s", (*reqs)[0])
-	}
-	for _, want := range []string{"半截正文", "继续", `"finish_reason":"stop"`} {
+	for _, want := range []string{"半截正文", `"code":"upstream_stream_interrupted"`} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("客户端可见流缺 %q:\n%s", want, s)
 		}
 	}
-	if strings.Contains(s, `"finish_reason":"length"`) {
-		t.Fatalf("续上之后 length 终态不应外泄:\n%s", s)
-	}
 }
 
-// TestContinueReaderMainSegCutRetryFailsEmitsErrorFrame 盲重试拿不到 200 → 补 error 帧
-// （恰好一个），客户端据此走请求失败的重试/退避（issue #418）。
-func TestContinueReaderMainSegCutRetryFailsEmitsErrorFrame(t *testing.T) {
+// 断流只在正文之后补一个 error 帧（issue #418）。
+func TestContinueReaderMainSegCutEmitsErrorFrame(t *testing.T) {
 	cut := `data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"半截正文"}}]}` + "\n\n"
 	up, _ := fakeContinueUpstream(t, func(call int) (int, string) { return 500, `{"code":11102,"msg":"boom"}` })
 	r := newTestContinueReader(t, up, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
@@ -260,7 +250,7 @@ func TestContinueReaderCutNoContentNoTerminal(t *testing.T) {
 	if strings.Contains(string(out), "finish_reason") {
 		t.Fatalf("零输出断流不得补终态（会让空流 502 观测失真）:\n%s", out)
 	}
-	// 也没有可续的东西：盲重试的资格要求「已经产出过内容」。
+	// 零输出同样不能重试。
 	if len(*reqs) != 0 {
 		t.Fatalf("零输出断流不该发盲重试，got=%d", len(*reqs))
 	}
@@ -358,10 +348,8 @@ func TestStreamCutMidToolCallMarksTruncated(t *testing.T) {
 	}
 }
 
-// TestResponsesStreamCutAutoContinued 端到端（用户报的那个症状）：上游流半路断掉
-// （有正文、无 finish_reason、无 [DONE]）→ 网关自动带已收内容续写一次 → 客户端看到的
-// 是一条连续输出、以 response.completed 正常收尾，而不是「半截 + 要手动继续」。
-func TestResponsesStreamCutAutoContinued(t *testing.T) {
+// Responses 即使显式授权续写，正文断流也只报告失败，不替客户端继续。
+func TestResponsesStreamCutNoReplay(t *testing.T) {
 	cut := `data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"半截"}}]}` + "\n\n"
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) {
 		if call == 1 {
@@ -375,20 +363,17 @@ func TestResponsesStreamCutAutoContinued(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses",
 		strings.NewReader(`{"model":"m","stream":true,"input":"hi"}`)))
 	body := rec.Body.String()
-	if len(*reqs) != 2 {
-		t.Fatalf("应恰好 1 次自动续写（共 2 次上游调用），got=%d", len(*reqs))
+	if len(*reqs) != 1 {
+		t.Fatalf("断流不应自动续写，got=%d", len(*reqs))
 	}
-	if !strings.Contains((*reqs)[1], "半截") {
-		t.Fatalf("续写请求应带已收内容（幂等不重复）:\n%s", (*reqs)[1])
-	}
-	for _, want := range []string{"半截", "继续", "response.completed"} {
+	for _, want := range []string{"半截", "response.failed", "upstream_stream_interrupted"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("客户端可见流缺 %q:\n%s", want, body)
 		}
 	}
-	for _, bad := range []string{"response.incomplete", "max_output_tokens"} {
+	for _, bad := range []string{"继续", "response.completed", "response.incomplete", "max_output_tokens"} {
 		if strings.Contains(body, bad) {
-			t.Fatalf("续上之后不得报截断（%s）:\n%s", bad, body)
+			t.Fatalf("断流不应出现 %s:\n%s", bad, body)
 		}
 	}
 }
@@ -648,11 +633,8 @@ func TestContinueInStreamErrorFrameNoRetry(t *testing.T) {
 	}
 }
 
-// TestContinueReaderSeg2StreamCutBlindRetry 续写段被上游断流（无 finish_reason
-// 直接 EOF）时盲重试一次：重试请求体与断流段逐字节相同（已收内容都进 assistant
-// 前缀，幂等不重复），客户端最终拿到完整内容。线上 17:50 的「32k 处截断」正是
-// 这条路径（15 次续写里 1 次上游断流）。
-func TestContinueReaderSeg2StreamCutBlindRetry(t *testing.T) {
+// 合法 length 续写后再断流，不能再开第三段。
+func TestContinueReaderSeg2StreamCutNoRetry(t *testing.T) {
 	// 断流段：有正文、无 finish_reason、无 [DONE]，直接 EOF。
 	segCut := `data: {"id":"cmpl-2","choices":[{"index":0,"delta":{"content":"部分"}}]}` + "\n\n"
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) {
@@ -668,19 +650,16 @@ func TestContinueReaderSeg2StreamCutBlindRetry(t *testing.T) {
 		t.Fatalf("read: %v", err)
 	}
 	s := string(out)
-	if len(*reqs) != 2 {
-		t.Fatalf("盲重试后应有 2 次续写请求，实际 %d", len(*reqs))
+	if len(*reqs) != 1 || !strings.Contains((*reqs)[0], "你好世界") {
+		t.Fatalf("只应按首段 length 续写一次，实际 %v", *reqs)
 	}
-	if !strings.Contains((*reqs)[1], "部分") {
-		t.Fatalf("重试请求应携带断流段已收内容（幂等不重复）:\n%s", (*reqs)[1])
-	}
-	for _, want := range []string{"你好", "世界", "部分", "继续", `"finish_reason":"stop"`} {
+	for _, want := range []string{"你好", "世界", "部分", `"code":"upstream_stream_interrupted"`} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("客户端可见流缺 %q:\n%s", want, s)
 		}
 	}
-	if strings.Contains(s, `"finish_reason":"length"`) {
-		t.Fatalf("续写成功后 length 终态不应外泄:\n%s", s)
+	if strings.Contains(s, `"finish_reason"`) || strings.Contains(s, "继续") {
+		t.Fatalf("续写段断流不应伪造终态或重试:\n%s", s)
 	}
 }
 
@@ -722,7 +701,7 @@ func TestContinueFrameUsesBareModel(t *testing.T) {
 
 // TestContinueReaderPseudoCutYieldsErrStreamCut 伪流式：上游断流（无 finish_reason、
 // 无 data: [DONE]）不再同账号盲重试、也不补 length 终态，而是把 upstream.ErrStreamCut
-// 交给上层换号。改动前同一形态会先盲重试一次、失败后以 finish_reason=length 收尾。
+// 交给上层报错。
 func TestContinueReaderPseudoCutYieldsErrStreamCut(t *testing.T) {
 	body := `{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`
 	cut := `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"

@@ -127,10 +127,9 @@ type continueReader struct {
 	errSeen  bool
 	id       string
 
-	blindRetried bool // 断流盲重试已用（每请求一次；见 canContinue）
+	veto bool // 拒绝或不可信的终态禁止所有增强，不能被后续帧撤销。
 
-	// pseudo 伪流式模式：断流不再同账号盲重试、不再补 length 终态，
-	// 而是把 upstream.ErrStreamCut 交给上层换号（此时客户端只收到注释帧）。
+	// pseudo 伪流式模式：断流由 upstream.ErrStreamCut 上报。
 	pseudo bool
 	cutErr error
 
@@ -190,11 +189,6 @@ type continueReader struct {
 	openCtx  context.Context
 	stopOpen context.CancelFunc
 
-	// readErr 本段结束时的读错误（nil = 上游 [DONE] 正常收尾）。用于区分「上游
-	// 断流」与「客户端先断开」——两者的 err 都是非 nil，但归因完全不同：后者是
-	// 人走了，不是上游故障，报成「疑似上游断流」会把排障引向错误方向。
-	readErr error
-
 	usage map[string]any // 跨段累计 usage（数字叶子求和）
 
 	// 本段 usage 快照（每段重置）：判断「预算被思考吃光」只能看当前段——
@@ -215,7 +209,7 @@ type continueReader struct {
 	switchable        int8
 	clientThinkingOff bool
 
-	// billed 已结束各段 usage 的纯求和（记账口径）。续写、盲重试、各类救援每段都是一次单独计费的
+	// billed 已结束各段 usage 的纯求和（记账口径）。续写、各类救援每段都是一次单独计费的
 	// 上游调用，prompt 也是每段各算一次；客户端看到的 usage（见 mergeUsage）为了不虚报上下文
 	// 占用只取末段 prompt，记到账号 / 用量 / 预算上的必须是这一份。segUsage 当前段的 usage。
 	billed   map[string]any
@@ -365,11 +359,15 @@ func (r *continueReader) step() {
 	line, err := r.br.ReadString('\n')
 	trimmed := strings.TrimRight(line, "\r\n")
 	switch {
-	case strings.HasPrefix(trimmed, "data: [DONE]"):
-		r.endSegment(true)
-		return
-	case strings.HasPrefix(trimmed, "data: "):
-		r.frame(strings.TrimPrefix(trimmed, "data: "))
+	case strings.HasPrefix(trimmed, "data:"):
+		payload := strings.TrimSpace(trimmed[len("data:"):])
+		if payload == "[DONE]" {
+			r.endSegment(true)
+			return
+		}
+		if payload != "" {
+			r.frame(payload)
+		}
 	case trimmed != "":
 		// 注释/心跳等非 data 行原样透传。必须**补一个空行**恢复帧边界：
 		// 上游的 ": heartbeat\n" 后面跟着的是下一帧的 "data: ..."（本层吞掉了
@@ -381,9 +379,32 @@ func (r *continueReader) step() {
 		r.out = append(r.out, '\n')
 	}
 	if err != nil {
-		r.readErr = err // 含 io.EOF 与读错误：交给 endSegment 归因并决定续/降级/结束
+		if err != io.EOF {
+			r.veto = true
+		}
 		r.endSegment(false)
 	}
+}
+
+// observeChoice 与只采纳工具调用的候选段共用。拒绝也算可见输出，不能当空帧丢掉。
+func (r *continueReader) observeChoice(c map[string]any) (refused bool) {
+	for _, key := range []string{"delta", "message"} {
+		msg, _ := c[key].(map[string]any)
+		if msg["function_call"] != nil || (key == "message" && msg["tool_calls"] != nil) {
+			r.veto = true
+		}
+		if v := msg["refusal"]; v != nil && v != "" {
+			r.veto, refused = true, true
+		}
+	}
+	if fr, _ := c["finish_reason"].(string); fr != "" {
+		if r.finish != "" && fr != r.finish {
+			r.veto = true
+		} else {
+			r.finish = fr
+		}
+	}
+	return refused
 }
 
 // frame 处理一个 data 帧：解析状态（正文/推理/工具/usage），决定透传、吞掉或入 tail。
@@ -397,15 +418,15 @@ func (r *continueReader) frame(payload string) {
 	var obj map[string]any
 	if json.Unmarshal([]byte(payload), &obj) != nil {
 		// 粘帧（issue #197，见 upstream/sse_frame_split.go）：拆开逐份走本函数，每份都记状态、
-		// 各自成帧。原样透传的话，粘在里面的 error / finish_reason / usage 都记不到，续写层
-		// 会把这一段当成「无 finish 断流」去续写。
+		// 各自成帧。原样透传的话，粘在里面的 error / finish_reason / usage 都记不到。
 		if parts := upstream.SplitConcatenatedJSON(payload); len(parts) > 1 {
 			for _, p := range parts {
 				r.frame(p)
 			}
 			return
 		}
-		// 非法 JSON：原样透传（不解析状态，防抖）
+		// 非法 JSON：原样透传，但不能据此确认可换段。
+		r.veto = true
 		r.emit(payload)
 		return
 	}
@@ -415,9 +436,7 @@ func (r *continueReader) frame(payload string) {
 		return
 	}
 	// 同型的「流内失败帧」：上游把安全策略拦截这类失败塞在顶层 {code,msg,displayMsg}、
-	// 无 choices、无 error。若不认它，这帧会走完常规路径后什么都不命中（errSeen 不置位）
-	// —— 于是 (a) 日志把它记成「段无 finish 结束（疑似上游断流）」，(b) 续写段还会白跑
-	// 一次盲重试去撞同一个已被拦的账号。按显式失败处理：如实透传 + 终止续写。
+	// 无 choices、无 error。按显式失败处理：如实透传 + 终止续写。
 	if code, msg, ok := upstream.StreamErrorFrame(obj); ok {
 		log.Printf("WARN: [continue] acct=%s 流内失败帧 code=%d msg=%q → 按显式失败终止（不续写）",
 			logfmt.Label(r.acct.UID, r.acct.Nickname), code, msg)
@@ -442,6 +461,10 @@ func (r *continueReader) frame(payload string) {
 	rebuilt := false
 	if chs, ok := obj["choices"].([]any); ok && len(chs) > 0 {
 		if c, ok := chs[0].(map[string]any); ok {
+			if idx, present := c["index"]; len(chs) != 1 || (present && idx != float64(0)) {
+				r.veto = true
+			}
+			deltaNonEmpty = r.observeChoice(c)
 			if d, ok := c["delta"].(map[string]any); ok {
 				if s, ok := d["reasoning_content"].(string); ok && s != "" {
 					r.reason.WriteString(s)
@@ -484,9 +507,6 @@ func (r *continueReader) frame(payload string) {
 					r.toolSeen = true
 					deltaNonEmpty = true
 				}
-			}
-			if fr, ok := c["finish_reason"].(string); ok && fr != "" {
-				r.finish = fr
 			}
 		}
 	}
@@ -641,7 +661,6 @@ func (r *continueReader) maybeKeepalive() {
 type pendingSeg struct {
 	ch      chan segOpenResult
 	sawDone bool // 触发换段的那一段是否以 [DONE] 收尾（失败收尾时要原样使用）
-	next    int  // 换段失败后从决策链的哪一条接着判（见 decideNext）
 	onOK    func(io.ReadCloser)
 	onFail  func(status int, err error)
 }
@@ -652,20 +671,19 @@ type segOpenResult struct {
 	err    error
 }
 
-// openSegmentAsync 异步发起换段请求（续写 / 救援 / 盲重试共用）。
+// openSegmentAsync 异步发起换段请求（续写 / 救援共用）。
 //
 // 为什么必须异步：ChatStreamContext 是一次完整的上游 POST（十万级 prompt 的 prefill
 // 常 3~15s，慢时 30s+）。同步调用会把 Read() 卡在这段窗口里，客户端一个字节都收不
 // 到——流式客户端有 idle 超时，静默到阈值就主动断开，用户看到的就是「说到一半突然
 // 中断」。Trae 那种单段直通没有这个窗口，同一客户端在两边表现不同，这也是原因之一。
 //
-// rule 是发起这次换段的那一条（switchStarved 等）：失败时从它的下一条接着判。
-// 返回 false 表示已有在途请求（不应发生，调用方按原路径继续）。
-func (r *continueReader) openSegmentAsync(rule int, body []byte, onOK func(io.ReadCloser), onFail func(int, error)) bool {
+// 返回 false 表示已有在途请求。
+func (r *continueReader) openSegmentAsync(body []byte, onOK func(io.ReadCloser), onFail func(int, error)) bool {
 	if r.pending != nil {
 		return false
 	}
-	ps := &pendingSeg{ch: make(chan segOpenResult, 1), sawDone: r.segSawDone, next: rule + 1, onOK: onOK, onFail: onFail}
+	ps := &pendingSeg{ch: make(chan segOpenResult, 1), sawDone: r.segSawDone, onOK: onOK, onFail: onFail}
 	r.pending = ps
 	go func() {
 		rc, status, _, err := r.up.ChatStreamContext(r.openCtx, r.acct, body, r.clientIP, r.meta, nil)
@@ -676,7 +694,7 @@ func (r *continueReader) openSegmentAsync(rule int, body []byte, onOK func(io.Re
 
 // pollPending 轮询在途的换段请求：
 //   - 拿到且成功 → 交给 onOK 安装新段（调用方随后继续读）；
-//   - 拿到但失败 → onFail 记日志，从决策链的下一条接着判（与同步版本一致，见 decideNext）；
+//   - 拿到但失败 → onFail 记日志，回放原段终态，不再换段；
 //   - 还没拿到 → 按需补一条 ": keepalive" 注释帧，让客户端看到数据流动。
 func (r *continueReader) pollPending() bool {
 	ps := r.pending
@@ -690,7 +708,7 @@ func (r *continueReader) pollPending() bool {
 	select {
 	case res := <-ps.ch:
 		r.pending = nil
-		if res.err == nil && res.status < 400 && res.rc != nil {
+		if res.err == nil && res.status >= 200 && res.status < 300 && res.rc != nil && !r.clientGone() {
 			ps.onOK(res.rc)
 			return true
 		}
@@ -698,7 +716,7 @@ func (r *continueReader) pollPending() bool {
 			res.rc.Close()
 		}
 		ps.onFail(res.status, res.err)
-		r.decideNext(ps.sawDone, ps.next)
+		r.finishStream(ps.sawDone)
 		return true
 	case <-time.After(wait):
 		r.maybeKeepalive()
@@ -721,75 +739,43 @@ func (r *continueReader) endSegment(sawDone bool) {
 	if r.grants.Allows(livecfg.Browser) {
 		r.flushBrowserHold()
 	}
-	// 本段 usage 计入记账合计：必须在任何换段（救援、续写、盲重试）之前。
+	// 即使候选段被丢弃，也必须先入账。回滚到首段终态后不再尝试其它规则。
 	r.flushSegUsage()
-	if r.grants == 0 {
+	if r.grants == 0 || r.settleToolOnly(sawDone) || r.veto || r.clientGone() {
 		r.finishStream(sawDone)
 		return
 	}
-	// 安全续写段的裁决：拿到完整工具调用就采纳（继续正常收尾），否则回滚到首段终态。
-	r.settleToolOnly(sawDone)
-	r.decideNext(sawDone, switchStarved)
-}
-
-// 段结束后的换段决策链，按优先级排列（decideNext 依次判）。
-const (
-	switchStarved         = iota // 空截断救援（tryStarvedRetry）
-	switchBrowserComplete        // 浏览器完成控制标记误收尾
-	switchToolOnly               // 安全续写（tryToolOnlyRescue）
-	switchNarration              // 预告式收尾救援（tryNarrationRetry）
-	switchContinue               // length 截断续写 / 断流盲重试（canContinue）
-)
-
-// decideNext 从第 from 条开始依次判换段，命中就异步发起；都不命中就收尾。
-//
-// 换段请求失败时从失败那一条的下一条接着判（pollPending）：与同步发起时「这条返回 false
-// 就落到下一条」一致——例如无限额请求的空截断救援失败后，仍可走一次续写。已经发起过的
-// 规则各自记了用过（starvedTried 等），不会重复发起。
-func (r *continueReader) decideNext(sawDone bool, from int) {
 	r.rescueWhy = r.rescueWhy[:0]
-	if from <= switchStarved && r.grants.Allows(livecfg.Starved) && r.tryStarvedRetry() {
+	if r.grants.Allows(livecfg.Starved) && r.tryStarvedRetry() {
 		return
 	}
 	// 浏览器控制标记不是最终答案：不把它透给客户端，补发一次真正的续写。
-	if from <= switchBrowserComplete && r.grants.Allows(livecfg.Browser) && r.tryBrowserCompleteRescue() {
+	if r.grants.Allows(livecfg.Browser) && r.tryBrowserCompleteRescue() {
 		return
 	}
 	// 安全续写（只采纳工具调用）：模型刚看完工具结果却只写一句就收尾。
-	if from <= switchToolOnly && r.grants.Allows(livecfg.ToolOnly) && r.tryToolOnlyRescue() {
+	if r.grants.Allows(livecfg.ToolOnly) && r.tryToolOnlyRescue() {
 		return
 	}
 	// 预告式收尾（finish=stop + 正文停在「……：」上 + 工具类请求）：续写剩余内容。
-	// 这条必须排在 canContinue 之前判断，但两者互斥（后者要求 finish=length 或断流）。
-	if from <= switchNarration && r.grants.Allows(livecfg.Narration) && r.tryNarrationRetry() {
+	if r.grants.Allows(livecfg.Narration) && r.tryNarrationRetry() {
 		return
 	}
-	if from > switchContinue {
-		// 续写请求本身失败：落到收尾（回放 length 或补 error 帧，日志已在失败回调里记过）。
-	} else if r.grants.Allows(livecfg.Length) && r.canContinue(sawDone) {
-		// 必须是「断流盲重试」还是「length 截断续写」（r.finish 在续写成功后被重置）。
-		blind := !sawDone && r.finish == ""
+	if r.grants.Allows(livecfg.Length) && r.canContinue() {
 		body, err := r.continuationBody()
 		if err == nil {
 			// 异步换段：等待期内客户端只会收到 keepalive，不会出现整段静默。
-			if r.openSegmentAsync(switchContinue, body, func(rc io.ReadCloser) {
+			if r.openSegmentAsync(body, func(rc io.ReadCloser) {
 				r.seg++
-				if blind {
-					r.blindRetried = true
-				}
 				r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
-				blindNote := ""
-				if blind {
-					blindNote = " (断流盲重试)"
-				}
 				starvedNote := ""
 				if r.limitSet && r.starvedByThinking() {
 					starvedNote = fmt.Sprintf(" (思考吃光预算 think=%d/%d，关思考续写)", int(r.segThink), int(r.segCompletion))
 				} else if r.budgetWasRaised() {
 					starvedNote = fmt.Sprintf(" (额度已被网关抬到下限 %d，续接被该上限切断的正文)", r.budgetFloor)
 				}
-				log.Printf("[continue] seg=%d model=%s text=%dB reason=%dB%s%s -> 续写",
-					r.seg, bareModelOf(r.body), r.text.Len(), r.reason.Len(), blindNote, starvedNote)
+				log.Printf("[continue] seg=%d model=%s text=%dB reason=%dB%s -> 续写",
+					r.seg, bareModelOf(r.body), r.text.Len(), r.reason.Len(), starvedNote)
 				r.finish, r.tail = "", nil
 				// 本段 usage 快照归零：下一段的思考/正文构成要重新测（见 segCompletion）。
 				r.segCompletion, r.segThink = 0, 0
@@ -820,7 +806,7 @@ func (r *continueReader) finishStream(sawDone bool) {
 	if r.done {
 		return
 	}
-	// 伪流式：断流不补 length 终态、不回放 tail，直接把 ErrStreamCut 交给上层换号。
+	// 伪流式：断流不补 length 终态、不回放 tail，直接把 ErrStreamCut 交给上层报错。
 	// 已读到的内容都进了聚合体（客户端一个内容字节都没收到），这里丢掉的只是这次尝试。
 	if r.pseudo && r.cutNoFinish(sawDone) {
 		if r.clientGone() {
@@ -890,14 +876,14 @@ func (r *continueReader) finishStream(sawDone bool) {
 //
 // 不能看读错误是不是 context.Canceled：上游空闲看门狗（upstream/idle.go）静默超时
 // 时 cancel 的是派生的上游请求 ctx，读错误同样是 context canceled，可客户端还在等——
-// 那是上游断流，该按截断降级、照常盲重试。客户端真断开时 r.ctx 必然已取消，单看它就够。
+// 那是上游断流，该按断流报错。客户端真断开时 r.ctx 必然已取消，单看它就够。
 func (r *continueReader) clientGone() bool {
 	return r.ctx != nil && r.ctx.Err() != nil
 }
 
 // cutNoFinish 本段是否「没有任何正常收尾就结束」（上游断流）：既没给 finish_reason、
 // 也没发 data: [DONE]，且不是流内 error 帧（那是上游明说失败，客户端已收到 error 帧，
-// 不能再补一条截断终态与之矛盾）。三处共用同一判据：续写资格、终态降级、WARN 日志。
+// 不能再补一条截断终态与之矛盾）。
 func (r *continueReader) cutNoFinish(sawDone bool) bool {
 	return !sawDone && r.finish == "" && !r.errSeen
 }
@@ -923,7 +909,7 @@ func (r *continueReader) totalOutput() float64 {
 }
 
 // atSegmentCap 本请求的上游段数是否已用完（无限额请求 noLimitContinueSegments，带限额的
-// 续写例外 maxContinueSegments）。续写、盲重试与各类救援共用这一个判据。
+// 续写例外 maxContinueSegments）。续写与各类救援共用这一个判据。
 func (r *continueReader) atSegmentCap() bool {
 	if !r.limitSet {
 		return r.seg >= noLimitContinueSegments-1
@@ -971,9 +957,8 @@ func (r *continueReader) limitedButContinuable() bool {
 	return (r.starvedByThinking() || r.budgetWasRaised()) && r.thinkingSwitchable()
 }
 
-// canContinue 续写资格判定（sawDone=false 表示 EOF/读错误收尾——只有显式
-// finish_reason=length 才续，读错误不续，避免把故障流当截断流续错）。
-func (r *continueReader) canContinue(sawDone bool) bool {
+// canContinue 仅在明确的 length 终态下续写；断流不能证明重发幂等。
+func (r *continueReader) canContinue() bool {
 	switch {
 	case r.atSegmentCap():
 		return false
@@ -993,21 +978,6 @@ func (r *continueReader) canContinue(sawDone bool) bool {
 		// 客户端显式带限额 = 它只要这么多，截断是预期语义（Claude 客户端必带
 		// max_tokens，每回合 8192）。例外见 limitedButContinuable。
 		return false
-	case r.cutNoFinish(sawDone):
-		if r.pseudo {
-			// 伪流式：客户端只收到注释帧，换号比同账号盲重试更有价值
-			// （同一账号再撞一次仍是断流）。交给上层按 ErrStreamCut 处理。
-			return false
-		}
-		// 段无 finish 结束 = 上游偶发断流（线上实测：15 次续写里 1 次）。已产出内容时
-		// 允许一次盲重试：重试请求体把已收内容作为 assistant 前缀，幂等不重复。
-		// 主段同样给（此前只给 seg>0）——主段断流不是「请求本身失败」，它已经产出过
-		// 输出，把它交给截断终态正是「Codex 每次莫名中断、要手动继续」的主因（线上
-		// 实测 2 天内 27 次）。零输出段不给：没有可续的东西，且
-		// 客户端已断连时 ctx 已取消、重试发不出去，不会白烧额度。
-		// 含工具分片同样不给（与下面 length 分支同一条理由）：残缺 tool_calls 不进
-		// 重试前缀，模型会重发一遍，客户端在同一块里拼两次参数 → 半截 JSON 变垃圾。
-		return (r.seg > 0 || r.text.Len() > 0 || r.reason.Len() > 0) && !r.toolSeen && !r.blindRetried
 	case r.finish != "length":
 		return false
 	case r.toolSeen:

@@ -132,13 +132,6 @@ func outputBudget(obj map[string]any) int {
 	return 0
 }
 
-// tryStarvedRetry 空截断救援：客户端显式给了输出限额（limitSet 因此本来就挡住续写），
-// 而这一段的预算全被思考吃掉——正文零字节、无工具分片、finish_reason=length。
-// 同预算重发一次、把 thinking 关掉，让正文落进客户端要的额度里。
-//
-// 与续写的分工：没有 limitSet 时这一形态由 canContinue 的续写分支接走（追加 assistant
-// 前缀要它继续写）；这里只处理「客户端限额不许续」的那一半。每请求一次，失败就按原路
-// 降级——不救援时客户端行为与接线前完全一致（finish_reason=length 的空回复）。
 // emptiedByThinking 本轮是否「思考完就直接收尾、正文一个字没有」。
 //
 // 形态（线上实测，codex/droid 类客户端声明了工具、prompt 十万级）：
@@ -155,6 +148,7 @@ func (r *continueReader) emptiedByThinking() bool {
 		!bodyDeclaresUserDeliveryTool(r.body)
 }
 
+// tryStarvedRetry 在 length 续写前尝试一次关思考重发；失败直接回放原终态。
 func (r *continueReader) tryStarvedRetry() bool {
 	switch {
 	case r.starvedTried, r.errSeen, r.toolSeen:
@@ -181,7 +175,7 @@ func (r *continueReader) tryStarvedRetry() bool {
 		cause = "思考完直接收尾"
 	}
 	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
-	return r.openSegmentAsync(switchStarved, body, func(rc io.ReadCloser) {
+	return r.openSegmentAsync(body, func(rc io.ReadCloser) {
 		r.seg++
 		r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
 		r.finish, r.tail = "", nil
@@ -191,7 +185,7 @@ func (r *continueReader) tryStarvedRetry() bool {
 		log.Printf("[starved] acct=%s model=%s seg=%d %s（正文 0B）→ 同额度关思考重发",
 			logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg, cause)
 	}, func(status int, err error) {
-		log.Printf("WARN: [starved] acct=%s seg=%d 关思考重发失败（status=%d err=%v）→ 接着判下一条（续写或按截断收尾）",
+		log.Printf("WARN: [starved] acct=%s seg=%d 关思考重发失败（status=%d err=%v）→ 按原样收尾",
 			logfmt.Label(r.acct.UID, r.acct.Nickname), r.seg+1, status, err)
 	})
 }

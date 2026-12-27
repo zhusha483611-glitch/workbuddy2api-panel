@@ -22,7 +22,8 @@ func TestContinueClientGoneNotUpstreamCut(t *testing.T) {
 	if !r.clientGone() {
 		t.Fatal("ctx 已取消时应判定客户端断开")
 	}
-	if r.canContinue(false) {
+	r.finish = "length"
+	if r.canContinue() {
 		t.Fatal("客户端断开后不该再发续写请求")
 	}
 }
@@ -45,7 +46,7 @@ func (c *cutThenErr) Close() error { return nil }
 
 // 读错误同为 context canceled 时，只有客户端自己的请求 ctx 取消才算「客户端先断开」。
 // 上游静默超时被空闲看门狗（upstream/idle.go）掐断时，取消的是派生的上游请求 ctx，
-// 客户端还在等：仍按上游断流处理，照常盲重试一次。
+// 客户端还在等：仍按上游断流处理，只补错误帧，不重试。
 func TestContinueClientGoneOnlyByClientContext(t *testing.T) {
 	cut := `data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"半截正文"}}]}` + "\n\n"
 	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
@@ -55,7 +56,7 @@ func TestContinueClientGoneOnlyByClientContext(t *testing.T) {
 		clientGone  bool
 		wantRetries int
 	}{
-		{"idle watchdog cut, client still waiting", false, 1},
+		{"idle watchdog cut, client still waiting", false, 0},
 		{"client disconnected", true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -70,6 +71,9 @@ func TestContinueClientGoneOnlyByClientContext(t *testing.T) {
 			out, _ := io.ReadAll(r)
 			if len(*reqs) != tc.wantRetries {
 				t.Fatalf("续写请求 %d 次，want %d", len(*reqs), tc.wantRetries)
+			}
+			if strings.Contains(string(out), "upstream_stream_interrupted") == tc.clientGone {
+				t.Fatalf("断流错误归因有误: %s", out)
 			}
 			if tc.clientGone && strings.Contains(string(out), `"finish_reason":"length"`) {
 				t.Fatalf("客户端已断开不该补截断终态:\n%s", out)

@@ -129,16 +129,11 @@ func codexReasoning(e map[string]any, allowCustom bool) ([]map[string]any, strin
 	if def != "" && seen[def] {
 		return levels, def
 	}
-	switch {
-	case len(levels) == 0:
-		return levels, ""
-	case seen["none"]:
+	if seen["none"] {
 		return levels, "none"
-	case seen["medium"]:
-		return levels, "medium"
-	default:
-		return levels, levels[0]["effort"].(string)
 	}
+	// 未声明默认档或客户端不认识该档时，不替它开启思考。
+	return levels, ""
 }
 
 func codexEffort(s string) string {

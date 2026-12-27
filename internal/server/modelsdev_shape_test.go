@@ -15,6 +15,8 @@ import (
 func TestModelsDevShapeKeepsOriginalFields(t *testing.T) {
 	mi := upstream.ModelInfo{
 		ID:                "fast-model",
+		ContextWindow:     300000,
+		Efforts:           []string{"medium"},
 		Name:              "快速",
 		SupportsImages:    true,
 		SupportsToolCall:  true,

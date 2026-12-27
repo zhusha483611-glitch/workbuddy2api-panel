@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -13,7 +14,7 @@ func policyHandler(t *testing.T, p *upstream.EffortPolicy) *Handler {
 	t.Helper()
 	c := &upstream.Client{}
 	c.SetEffortPolicy(p)
-	return &Handler{cfg: Config{Upstream: c}}
+	return &Handler{cfg: Config{Upstream: c, Policy: livecfg.Thinking}}
 }
 
 func TestDeclareReasoningDefaultEffortFollowsGateway(t *testing.T) {

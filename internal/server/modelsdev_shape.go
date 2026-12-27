@@ -2,7 +2,7 @@ package server
 
 import "github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 
-// applyModelsDevShape 在 /v1/models 条目上「追加」models.dev 形状的能力声明。
+// applyModelsDevShape 先按精确目录校正对话能力，再追加 models.dev 形状。
 //
 // 为什么要有这一份：网关原有的声明键（supports_images / supports_tool_call /
 // reasoning_supported_efforts / can_disable_thinking …）是上游模型对象的原样透出，
@@ -12,13 +12,10 @@ import "github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 // max_output_tokens），images 与 efforts 全是空/默认。
 //
 // 三条硬规则（改这个函数时别破坏）：
-//  1. 纯追加：只写 models.dev 独有键（唯一的例外是函数末尾的
-//     supported_reasoning_levels，它是 magpie 的私有方言，见那里的说明），绝不覆盖
-//     id/name/object/created/owned_by 与原有能力旗标。原有输出逐字节不变是这次
-//     改动的验收前提。
+//  1. 保留元数据；显式 false 优先，不能用静态兜底把未知变成支持。
 //  2. 同源派生：limit.context / limit.output 直接读调用方已经算好的 entry 值，
 //     本函数**不重算**上下文与输出上限——两处各算一次必然漂移。efforts 同理，
-//     由调用方（upstream.EffortListing 的策略结果）传进来。
+//     按本域当前版本的目录声明。
 //  3. 不编造：没有数据源的字段一律不写。models.dev 目录里还有 attachment / cost /
 //     open_weights / release_date / knowledge / temperature / family /
 //     structured_output，我们一个都拿不到（尤其 cost 没有美元口径，credits 是积分
@@ -27,6 +24,38 @@ import "github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 // imageOut 为 true 时是出图模型（/v1/models 里 image_generation=true 那批）：
 // output 模态写 ["image"]，这类条目本来也没有 context/output，limit 自然省略。
 func applyModelsDevShape(entry map[string]any, mi upstream.ModelInfo, efforts []string, imageOut bool) {
+	if mi.ID != "" && mi.GenerationKind == "" && !imageOut {
+		// modelList 的家族/缓存兜底不能证明这个域和版本有相同上限。
+		if mi.ContextWindow <= 0 {
+			delete(entry, "context_length")
+		}
+		if mi.MaxTokens <= 0 {
+			delete(entry, "max_output_tokens")
+		}
+		if mi.SupportsImagesSet {
+			entry["supports_images"] = mi.SupportsImages
+		}
+		if mi.SupportsToolCallSet {
+			entry["supports_tool_call"] = mi.SupportsToolCall
+		}
+		if mi.SupportsReasoningSet {
+			entry["supports_reasoning"] = mi.SupportsReasoning
+		}
+		if len(mi.Efforts) == 0 || mi.SupportsReasoningSet && !mi.SupportsReasoning {
+			efforts = nil
+			delete(entry, "reasoning_supported_efforts")
+			delete(entry, "reasoning_default_effort")
+			// 固定档优先于同名模型的静态多档表。
+			if mi.SupportsReasoning && mi.DefaultEffort != "" {
+				efforts = []string{mi.DefaultEffort}
+				entry["reasoning_default_effort"] = mi.DefaultEffort
+				if mi.CanDisableThinking && mi.DefaultEffort != reasoningOffEffort {
+					efforts = append(efforts, reasoningOffEffort)
+				}
+				entry["reasoning_supported_efforts"] = efforts
+			}
+		}
+	}
 	// —— modalities：看图为 input 加 image，出图为 output 写 image ——
 	input := []string{"text"}
 	if mi.SupportsImages {
@@ -52,9 +81,17 @@ func applyModelsDevShape(entry map[string]any, mi upstream.ModelInfo, efforts []
 		entry["limit"] = limit
 	}
 
-	// —— 能力布尔：false 不写（缺省即不支持，与上方原有旗标同口径） ——
-	if mi.SupportsToolCall {
-		entry["tool_call"] = true
+	// 未知省略，显式不支持保留 false。
+	if mi.SupportsToolCallSet || mi.SupportsToolCall {
+		entry["tool_call"] = mi.SupportsToolCall
+	}
+	if mi.SupportsReasoningSet && !mi.SupportsReasoning {
+		entry["reasoning"] = false
+		delete(entry, "only_reasoning")
+		delete(entry, "can_disable_thinking")
+		delete(entry, "reasoning_effort")
+		delete(entry, "reasoning_summary")
+		return
 	}
 	if mi.SupportsReasoning || len(efforts) > 0 {
 		entry["reasoning"] = true

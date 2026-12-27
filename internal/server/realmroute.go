@@ -11,9 +11,97 @@
 package server
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
+
+// candidateAllowed 只用于替代目标。传最终域、裸名和改写前的 Chat 请求；
+// 不探测、不选号。原模型仍按已知不支持才拒绝的规则处理。
+func (h *Handler) candidateAllowed(realm, bare string, body []byte, hosted bool) bool {
+	var req struct {
+		Tools []struct {
+			Strict   bool
+			Function struct{ Strict bool }
+		} `json:"tools"`
+		Choice   any                    `json:"tool_choice"`
+		Parallel *bool                  `json:"parallel_tool_calls"`
+		Format   *struct{ Type string } `json:"response_format"`
+		Thinking *struct {
+			Type   string
+			Budget int64 `json:"budget_tokens"`
+		} `json:"thinking"`
+		Effort        string `json:"reasoning_effort"`
+		CamelEffort   string `json:"reasoningEffort"`
+		Summary       string `json:"reasoning_summary"`
+		Reasoning     struct{ Effort, Summary string }
+		MaxTokens     int64 `json:"max_tokens"`
+		MaxCompletion int64 `json:"max_completion_tokens"`
+		MaxOutput     int64 `json:"max_output_tokens"`
+		Context       int64 `json:"context_length"`
+		Window        int64 `json:"context_window"`
+	}
+	if bare == "" || (realm != "cn" && realm != "global") || json.Unmarshal(body, &req) != nil {
+		return false
+	}
+	// A3 没有并行控制或结构化输出的能力证据，不能从普通工具支持推断。
+	if req.Parallel != nil || req.Format != nil && req.Format.Type != "text" {
+		return false
+	}
+	var mi upstream.ModelInfo
+	if h.cfg.Upstream != nil {
+		mi, _ = h.cfg.Upstream.ModelCapabilities(realm, bare)
+	}
+	tools := hosted
+	if !toolsForbidden(req.Choice) {
+		tools = tools || len(req.Tools) > 0 || req.Choice != nil && req.Choice != "auto"
+		for _, tool := range req.Tools {
+			if tool.Strict || tool.Function.Strict {
+				return false
+			}
+		}
+	}
+	if tools && !mi.SupportsToolCall || imagePartIfPresent(body) && !mi.SupportsImages {
+		return false
+	}
+	if max(req.MaxTokens, req.MaxCompletion, req.MaxOutput) > mi.MaxTokens || max(req.Context, req.Window) > mi.ContextWindow {
+		return false
+	}
+	for _, eff := range []string{req.Effort, req.CamelEffort, req.Reasoning.Effort} {
+		eff = codexEffort(eff)
+		switch eff {
+		case "":
+		case "none":
+			if !mi.CanDisableThinking {
+				return false
+			}
+		default:
+			fixed := len(mi.Efforts) == 0 && mi.DefaultEffort == eff
+			if !mi.SupportsReasoning || !fixed && !hasEffort(mi.Efforts, eff) {
+				return false
+			}
+		}
+	}
+	for _, summary := range []string{req.Summary, req.Reasoning.Summary} {
+		if summary != "" && (!mi.SupportsReasoning || mi.ReasoningSummary != summary) {
+			return false
+		}
+	}
+	if th := req.Thinking; th != nil {
+		switch th.Type {
+		case "disabled":
+			return mi.CanDisableThinking
+		case "enabled", "adaptive":
+			// 总输出上限不能证明支持独立的思考预算。
+			return mi.SupportsReasoning && th.Budget == 0
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // bareRealmChoice 裸名域偏好的纯判定（可测）。cnIDs / glNames 传 nil 表示该域
 // 目录未知（不参与选择）；capCN / capGL 是该域对 bare 的可接号数
@@ -119,6 +207,15 @@ func (h *Handler) routeCandidate(bare string) bool {
 // 列表里」的路由名追加到 /v1/models：克隆目标条目、id 换成 match、附 routed_to。
 // 不改既有条目；match 重复只列一次（首条规则优先级由 routeModelTarget 保证）。
 func (h *Handler) routedModelEntries(listed []map[string]any) []map[string]any {
+	// global 窄表只有名字，不经过 applyModelsDevShape；清掉静态猜值和旧档位。
+	for _, e := range listed {
+		if strings.HasPrefix(anyString(e["id"]), "global:") && e["modalities"] == nil && e["paid_variant_of"] == nil {
+			delete(e, "context_length")
+			delete(e, "max_output_tokens")
+			delete(e, "reasoning_supported_efforts")
+			delete(e, "reasoning_default_effort")
+		}
+	}
 	routes := h.loadLive().ModelRoutes
 	if len(listed) == 0 || len(routes) == 0 {
 		return listed

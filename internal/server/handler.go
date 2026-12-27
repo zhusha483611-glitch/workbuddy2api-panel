@@ -173,7 +173,7 @@ type Config struct {
 	// MaxPayloadBytes 入站请求体安全上限（字节，server.max_payload_bytes，默认 64MiB）。
 	// 只挡「大到能把进程读死」的上传，不做大请求预拦截（见 bodylimit.go）。启动时读取。
 	MaxPayloadBytes int64
-	// Shape 大请求体图片整形（去重/限量/按预算丢最旧，见 shape.go）。
+	// Shape 请求字节/图片上限，超限整单拒绝（见 shape.go）。
 	// 零值 = 关闭；启动时从 WB2A_SHAPE_* 读取（默认不设 = 完全维持现状）。
 	Shape ShapeOptions
 	// RestrictionHold 11140 风控连坐的全池暂停时长（upstream.restriction_hold_seconds，
@@ -1436,23 +1436,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
 		return
 	}
-	// 大请求体图片整形（默认关闭，见 shape.go）：客户端每轮重发全部 base64 图时，
-	// 去重/限量/按字节预算丢最旧的图，避免这段会话每轮都撞上游请求体上限。
-	// 图丢光仍超预算才回 413——那是真该由人开新会话，网关不再硬塞。
-	if h.cfg.Shape.enabled() {
-		shaped, sres := shapeChatBody(body, h.cfg.Shape)
-		if sres.changed() {
-			log.Printf("INFO: [server] shaped body: %d -> %d bytes, images %d -> %d (deduped=%d dropped=%d evicted=%d)",
-				sres.BytesBefore, sres.BytesAfter, sres.ImagesBefore, sres.ImagesAfter,
-				sres.Deduped, sres.Dropped, sres.Evicted)
-		}
-		if sres.OverBudget {
-			writeOpenAIErrorHint(w, http.StatusRequestEntityTooLarge, "payload_too_large",
-				fmt.Sprintf("request body is %d bytes even after dropping every image; the shaping budget is %d bytes (WB2A_SHAPE_MAX_BYTES) — start a new conversation or send fewer/smaller images", sres.BytesAfter, h.cfg.Shape.MaxBytes),
-				"history accumulates on the client and is resent every turn; a new conversation resets it, and raising WB2A_SHAPE_MAX_BYTES widens the budget")
-			return
-		}
-		body = shaped
+	if h.cfg.Shape.overBudget(body) {
+		writeOpenAIErrorHint(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+			"request exceeds the byte or image limit; no images were removed",
+			"send fewer or smaller images, or check WB2A_SHAPE_MAX_BYTES and WB2A_SHAPE_MAX_IMAGES")
+		return
 	}
 	var peek struct {
 		Stream     bool   `json:"stream"`
@@ -1852,10 +1840,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 同号重试（保住账号级前缀缓存，不换号不罚号、不占 MaxRotate 槽位），仍 11133
 	// 才按原样 400 透传。
 	paramInvalidRetried := false
-	// afterToolsApplied 本次请求是否已做过 11153 修复（工具结果与尾部 user 之间
-	// 插空 assistant，见 upstream/aftertools.go）。只做一次：形态修过仍被拒就是
-	// 同一形态的确定性拒绝，重复插只会改坏历史。
-	afterToolsApplied := false
 	// paramInvalidRetryUID 非空 = 下一轮要钉死用这个账号重试（11133 偶发重试：同号才能
 	// 保住账号级前缀缓存，换号就是几十万 token 的全量 miss）。
 	paramInvalidRetryUID := ""
@@ -2440,9 +2424,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var hopTiming upstream.ChatTiming
 		// 按模型的首字节策略（upstream.model_header_timeout_seconds）需要当前模型名。
 		chatMeta.Model = curModel
-		// 11153 记忆：该模型拒过「工具结果后直接跟 user」的历史 → 出站前先补空
-		// assistant（aftertools.go），不必每条都先吃一次 400 再重试。
-		body = upstream.ReplyAfterToolsIfKnown(bareModel, body)
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
 		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
@@ -2545,23 +2526,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadRequest
 				st.outcome = reqlog.OutcomeHTTPError
 				return
-			}
-			// 11153「the conversation must end with a user message」：个别模型拒绝
-			// 「工具结果后直接跟用户消息」的历史。请求形态问题、与账号无关（换号必然
-			// 再撞）：在工具结果与尾部 user 之间补一条空 assistant 后重试一次，不罚号、
-			// 不占轮转预算；后续同模型请求由上面的记忆直修，不再先吃一次 400。
-			if !afterToolsApplied && upstream.IsAfterToolsRefused(string(respBody)) {
-				if fixed, ok := upstream.ReplyAfterTools(body); ok {
-					body = fixed
-					afterToolsApplied = true
-					upstream.RememberAfterTools(bareModel)
-					delete(triedFor(curModel), acct.UID)
-					failKeepBinding(acct.UID)
-					log.Printf("WARN: [server] 11153 acct=%s model=%s: inserted empty assistant between tool result and user message, retry once",
-						logfmt.Label(acct.UID, acct.Nickname), bareModel)
-					i--
-					continue
-				}
 			}
 			// ⭐ 模型降级（pool.model_fallback）：**仅 6004 模型级限流**触发。
 			//
@@ -4445,15 +4409,18 @@ func imagePartIfPresent(body []byte) bool {
 // hasImagePart 报告聊天请求体是否携带多模态 image_url part（OpenAI 兼容形态
 // messages[].content[] {type:"image_url"}）。畸形/其他形态一律 false（hint 侧
 // 宁缺勿滥：判不出带图就不给「模型不支持图片」指向）。
-func hasImagePart(body []byte) bool {
+func hasImagePart(body []byte) bool { return countImageParts(body) > 0 }
+
+func countImageParts(body []byte) int {
 	var peek struct {
 		Messages []struct {
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
 	if json.Unmarshal(body, &peek) != nil {
-		return false
+		return 0
 	}
+	n := 0
 	for _, m := range peek.Messages {
 		// Text-only system/history messages use strings; tool-call messages
 		// may use null. Neither should hide images in another message.
@@ -4465,11 +4432,11 @@ func hasImagePart(body []byte) bool {
 		}
 		for _, p := range parts {
 			if p.Type == "image_url" {
-				return true
+				n++
 			}
 		}
 	}
-	return false
+	return n
 }
 
 // hintContext 组装 chatCompletions 的 gateway_hint 判定上下文：请求裸模型名 +

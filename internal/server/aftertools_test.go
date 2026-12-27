@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -31,10 +32,7 @@ func afterToolsInserted(raw string) bool {
 	return false
 }
 
-// TestChatAfterToolsRefusalInsertsAssistantAndRetries 锁定 11153 抢救：
-// 上游拒「工具结果后直接跟 user」时，网关插一条空 assistant 同号重试一次，
-// 不罚号；记住该模型后，下一条请求直接带修好的形态发出（不再先吃一次 400）。
-func TestChatAfterToolsRefusalInsertsAssistantAndRetries(t *testing.T) {
+func TestChatAfterToolsRefusalPreservesHistory(t *testing.T) {
 	upstream.ResetAfterToolsMemory()
 	defer upstream.ResetAfterToolsMemory()
 
@@ -74,32 +72,21 @@ func TestChatAfterToolsRefusalInsertsAssistantAndRetries(t *testing.T) {
 		return rec
 	}
 
-	rec := post()
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code=%d body=%s（11153 抢救后应成功）", rec.Code, rec.Body.String())
-	}
-	if len(bodies) != 2 {
-		t.Fatalf("upstream calls=%d want 2（原请求 + 修好形态后的重试）", len(bodies))
-	}
-	if afterToolsInserted(bodies[0]) {
-		t.Errorf("第一次出站不该已被改写：%s", bodies[0])
-	}
-	if !afterToolsInserted(bodies[1]) {
-		t.Errorf("重试的出站 body 应已插入空 assistant：%s", bodies[1])
-	}
-	if st, _ := p.Status("u1"); st.Cooling || st.Disabled || st.ConsecutiveFails != 0 || st.ErrTotal != 0 {
-		t.Errorf("11153 抢救不得罚号: %+v", st)
-	}
-
-	rec = post()
-	if rec.Code != http.StatusOK {
-		t.Fatalf("第二次请求 code=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if len(bodies) != 3 {
-		t.Fatalf("记住后第二次请求应一步到位：calls=%d", len(bodies))
-	}
-	if !afterToolsInserted(bodies[2]) {
-		t.Errorf("记住后第一次出站就应已修好：%s", bodies[2])
+	for i, policy := range []livecfg.Policy{0, livecfg.History, 0} {
+		h.cfg.Policy = policy
+		if i == 1 {
+			upstream.RememberAfterTools("glm-5.2")
+		}
+		rec := post()
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "must end with a user message") || len(bodies) != i+1 || afterToolsInserted(bodies[i]) {
+			t.Fatalf("code=%d body=%s requests=%v", rec.Code, rec.Body.String(), bodies)
+		}
+		if i == 0 && upstream.AfterToolsRemembered("glm-5.2") {
+			t.Fatal("learned a rewrite from 11153")
+		}
+		if st, _ := p.Status("u1"); st.Cooling || st.Disabled || st.ConsecutiveFails != 0 || st.ErrTotal != 0 {
+			t.Errorf("11153 不得罚号: %+v", st)
+		}
 	}
 }
 

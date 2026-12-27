@@ -8,6 +8,7 @@
 package prompt
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -45,6 +46,17 @@ func Load(mode, file string) (string, error) {
 	return string(raw), nil
 }
 
+// 仅改写消息，不经 float64 重编码工具 Schema 等字段。
+func promptBody(body []byte) map[string]any {
+	var obj map[string]any
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	if d.Decode(&obj) != nil || len(bytes.TrimSpace(body[d.InputOffset():])) != 0 {
+		return nil
+	}
+	return obj
+}
+
 // Rewrite 解析 OpenAI 请求体并替换系统提示词：
 //   - 删除 messages 中所有 role 为 system/developer 的消息；
 //   - 在 messages 头部插入一条 {"role":"system","content":systemPrompt}；
@@ -57,8 +69,8 @@ func Rewrite(body []byte, systemPrompt string) []byte {
 		return body
 	}
 	bodyParses.Add(1)
-	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
+	obj := promptBody(body)
+	if obj == nil {
 		return body
 	}
 	msgs, ok := obj["messages"].([]any)
@@ -339,8 +351,8 @@ func Append(body []byte, systemPrompt string) []byte {
 	if len(body) == 0 || systemPrompt == "" {
 		return body
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
+	obj := promptBody(body)
+	if obj == nil {
 		return body
 	}
 	msgs, ok := obj["messages"].([]any)

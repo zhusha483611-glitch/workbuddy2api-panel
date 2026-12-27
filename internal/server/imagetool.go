@@ -19,9 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"strings"
 
-	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -67,76 +65,48 @@ func imageResultB64(ctx context.Context, raw []byte) (string, error) {
 }
 
 var errNoImageData = errors.New("出图回执里没有图片")
+var errHostedImageUnavailable = errors.New("hosted image generation model is unavailable")
 
-// imageAugment 由 Responses 在声明托管出图且预算放行后调用。nil body 表示未执行（探测失败、
-// 模型没打算出图），调用方按普通对话继续；items 是补进回程 output 的输出项。
-func (h *Handler) imageAugment(ctx context.Context, chat []byte, realm string) ([]byte, []any) {
-	if ctx.Err() != nil || !chatBehavior(ctx).Policy.Allows(livecfg.HostedImage) {
-		return nil, nil
+// 探测失败不能重放；真正出图失败则以配对的工具结果告知模型。
+func (h *Handler) imageAugment(ctx context.Context, chat []byte, realm string) (hostedResult, error) {
+	imageRealm, model, err := h.imageModel("")
+	if err != nil || h.cfg.Upstream.ModelGone(imageRealm, model) {
+		return hostedResult{}, errHostedImageUnavailable
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(chat, &obj); err != nil {
-		return nil, nil
-	}
-	choice := obj["tool_choice"]
-	if m, ok := choice.(map[string]any); ok {
-		if len(m) != 1 || m["type"] == nil {
-			return nil, nil
-		}
-		choice = m["type"]
-	}
-	switch choice {
-	case nil, "auto", "required", imageToolName:
-	default:
-		return nil, nil
+	if err := decodeRequestObject(chat, &obj); err != nil {
+		return hostedResult{}, err
 	}
 	msgs, _ := obj["messages"].([]any)
-	if len(msgs) == 0 {
-		return nil, nil
+	calls, probe, _, err := h.hostedProbe(ctx, obj, msgs, realm, imageToolName)
+	if err != nil || len(calls) == 0 {
+		return hostedResult{answer: probe}, err
 	}
-	calls, next, _, err := h.hostedProbe(ctx, obj, msgs, realm, imageToolName)
-	if err != nil || len(calls) == 0 || len(next) != len(msgs)+1 || ctx.Err() != nil {
-		return nil, nil
-	}
-	// 先验证整批配对（含历史 ID），混合或重复调用不能先扣费再失败。
-	assistant, _ := next[len(msgs)].(map[string]any)
-	wire := anySlice(assistant["tool_calls"])
-	if len(wire) != len(calls) || (len(calls) > 1 && obj["parallel_tool_calls"] == false) {
-		return nil, nil
-	}
-	assistant["tool_calls"] = wire
-	for _, c := range calls {
+	// Charge only if the complete success receipt (larger than failure) fits.
+	next := append(msgs, probe.message, toolResultMsg(calls[0].ID, `{"status":"completed"}`))
+	for _, c := range calls[1:] {
 		next = append(next, toolResultMsg(c.ID, `{"status":"skipped","reason":"image_limit"}`))
 	}
 	if !upstream.ValidChatHistory(next) {
-		return nil, nil
+		return hostedResult{}, errors.New("invalid image tool history")
 	}
-	// 每次只执行第一条；直接读原始 prompt，不能把 query 或裁剪过的文本当作提示词。
-	call, _ := wire[0].(map[string]any)
-	fn, _ := call["function"].(map[string]any)
-	var args map[string]string
-	if json.Unmarshal([]byte(asString(fn["arguments"])), &args) != nil || len(args) != 1 || strings.TrimSpace(args["prompt"]) == "" {
-		return nil, nil
+	body, err := h.hostedReceipt(obj, next, realm, probe, false)
+	if err != nil {
+		return hostedResult{}, err
 	}
-	raw, err := h.imageGenerate(ctx, map[string]any{"prompt": args["prompt"]})
+	prompt := calls[0].Query
+	raw, err := h.imageGenerate(ctx, imageRealm, model, prompt)
 	var b64 string
 	if err == nil && ctx.Err() == nil {
 		b64, err = imageResultB64(ctx, raw)
 	}
 	if ctx.Err() != nil {
-		return nil, nil
+		return hostedResult{}, ctx.Err()
 	}
-	var items []any
-	status := `{"status":"failed"}`
-	if err == nil {
-		items = append(items, imageCallItem(calls[0].ID, args["prompt"], b64))
-		status = `{"status":"completed"}`
-	}
-	next[len(msgs)+1] = toolResultMsg(calls[0].ID, status)
-	obj["messages"] = next
-	b, err := json.Marshal(obj)
 	if err != nil {
-		return nil, nil
+		next[len(msgs)+1] = toolResultMsg(calls[0].ID, `{"status":"failed"}`)
+		body, err = h.hostedBody(obj, next)
+		return hostedResult{body: body}, err
 	}
-	return b, items
+	return hostedResult{body: body, items: []any{imageCallItem(calls[0].ID, prompt, b64)}}, nil
 }

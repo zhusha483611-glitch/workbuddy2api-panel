@@ -35,9 +35,9 @@ func TestHostedSearchCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(searchContext())
 	defer cancel()
 	f := &searchToolFake{streams: []string{parallelSearchStream("call_2")}, onSearch: cancel}
-	out, blocks := newSearchToolHandler(f).searchAugment(ctx, []byte(searchChat), "cn", serverSearchTool{Name: webSearchToolName})
-	if f.chatCalls != 1 || len(f.searchQ) != 1 || out == nil || len(out) != 0 || len(blocks) != 1 || blocks[0] != context.Canceled {
-		t.Fatal(f.chatCalls, f.searchQ, out, blocks)
+	out, err := newSearchToolHandler(f).searchAugment(ctx, []byte(searchChat), "cn", serverSearchTool{Name: webSearchToolName})
+	if f.chatCalls != 1 || len(f.searchQ) != 1 || out.body != nil || out.items != nil || out.answer != nil || err != context.Canceled {
+		t.Fatal(f.chatCalls, f.searchQ, out, err)
 	}
 }
 
@@ -100,18 +100,19 @@ func TestHostedSearchBatches(t *testing.T) {
 			}
 			f := &searchToolFake{streams: []string{tc.stream, next}}
 			h := newSearchToolHandler(f)
-			out, blocks := h.searchAugment(searchContext(), []byte(searchChat[:len(searchChat)-1]+tc.extra+`}`), "cn", serverSearchTool{Name: webSearchToolName, MaxUses: tc.limit})
+			result, err := h.searchAugment(searchContext(), []byte(searchChat[:len(searchChat)-1]+tc.extra+`}`), "cn", serverSearchTool{Name: webSearchToolName, MaxUses: tc.limit})
+			out, blocks := result.body, result.items
 			if len(f.searchQ) != tc.want {
 				t.Fatalf("searches=%v", f.searchQ)
 			}
 			if tc.want != 3 {
-				if out == nil || len(out) != 0 || len(blocks) != 1 {
+				if out != nil || blocks != nil || err == nil {
 					t.Fatalf("missing fatal error: %s %v", out, blocks)
 				}
-				if _, ok := blocks[0].(error); !ok {
-					t.Fatal(blocks)
-				}
 				return
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			msgs := reqBody(t, string(out))["messages"].([]any)
 			if f.chatCalls != 2 || len(msgs) != 6 || !upstream.ValidChatHistory(msgs) || len(blocks) != 6 || f.searchQ[1] != "second" {

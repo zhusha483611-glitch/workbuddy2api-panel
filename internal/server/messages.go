@@ -9,6 +9,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -94,19 +95,16 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 		noTools: peek.Choice == "none" || len(srv) > 0,
 		serial:  peek.Parallel != nil && !*peek.Parallel,
 	}
-	var augment func([]byte, string) []byte
+	var augment hostedAugment
 	if len(srv) > 0 {
-		if !h.cfg.Policy.Allows(livecfg.HostedSearch) {
+		if !chatBehavior(r.Context()).Policy.Allows(livecfg.HostedSearch) {
 			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "hosted web_search is not authorized")
 			return
 		}
-		augment = func(body []byte, realm string) []byte {
-			if r.Context().Err() == nil {
-				if augmented, blocks := h.searchAugment(r.Context(), body, realm, srv[0]); augmented != nil {
-					body, rw.prelude = augmented, blocks
-				}
-			}
-			return body
+		augment = func(ctx context.Context, body []byte, realm string) (hostedResult, error) {
+			result, err := h.searchAugment(ctx, body, realm, srv[0])
+			rw.prelude = result.items
+			return result, err
 		}
 	}
 	h.serveChat(rw, r2, augment)
@@ -594,6 +592,12 @@ func (w *messagesWriter) completion(obj map[string]any) map[string]any {
 		if text != "" {
 			content = append(content, map[string]any{"type": "text", "text": text})
 		}
+		if refusal, _ := msg["refusal"].(string); refusal != "" {
+			content = append(content, map[string]any{"type": "text", "text": refusal})
+			if fr == "stop" {
+				fr = "content_filter"
+			}
+		}
 		if anthropicStop(fr) == "tool_use" {
 			tcs, _ := msg["tool_calls"].([]any)
 			if !w.allowCalls(len(tcs)) {
@@ -732,7 +736,7 @@ func msgID(id string) string {
 
 func anthropicErrType(status int) string {
 	switch status {
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
 		return "invalid_request_error"
 	case http.StatusUnauthorized:
 		return "authentication_error"
@@ -780,6 +784,7 @@ type messagesWriter struct {
 
 type anthState struct {
 	started, failed, done bool
+	refused               bool
 	id, model, stop       string
 	thinkOpen             bool
 	thinkIdx              int
@@ -966,6 +971,12 @@ func (w *messagesWriter) handleChunk(obj map[string]any) error {
 				return err
 			}
 			if err := w.emitText(body); err != nil {
+				return err
+			}
+		}
+		if refusal, _ := d["refusal"].(string); refusal != "" {
+			w.x.refused = true
+			if err := w.emitText(refusal); err != nil {
 				return err
 			}
 		}
@@ -1210,6 +1221,9 @@ func (w *messagesWriter) closeAndStop() error {
 		return nil
 	}
 	stop := anthropicStop(w.x.stop)
+	if w.x.refused && stop == "end_turn" {
+		stop = "refusal"
+	}
 	if (stop == "tool_use" && !w.validTools()) || (stop == "end_turn" && len(w.x.tools) > 0) {
 		return w.emitError("invalid upstream tool calls", "api_error")
 	}

@@ -94,8 +94,8 @@ func TestImageAugmentGate(t *testing.T) {
 			f := &imageToolFake{imgFail: true}
 			h := newImageToolHandler(f)
 			ctx := context.WithValue(context.Background(), behaviorKey{}, &upstream.ChatBehavior{Policy: tc.policy})
-			body, items := h.imageAugment(ctx, []byte(`{"model":"glm-5.2","messages":[{"role":"user","content":"draw"}],"tool_choice":`+tc.choice+`}`), "cn")
-			if f.chatCalls != 0 || len(f.imgBodies) != 0 || body != nil || items != nil {
+			result, err := h.imageAugment(ctx, []byte(`{"model":"glm-5.2","messages":[{"role":"user","content":"draw"}],"tool_choice":`+tc.choice+`}`), "cn")
+			if f.chatCalls != 0 || len(f.imgBodies) != 0 || result.body != nil || result.items != nil || result.answer != nil || err == nil {
 				t.Fatalf("probe=%d images=%d", f.chatCalls, len(f.imgBodies))
 			}
 		})

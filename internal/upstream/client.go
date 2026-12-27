@@ -1924,6 +1924,17 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta Cha
 	return c.ChatStreamContext(context.Background(), a, body, clientIP, meta, nil)
 }
 
+var ErrChatTooLarge = errors.New("hosted request exceeds the byte or image limit")
+
+// PrepareChatRequest is shared by hosted receipt preflight and the actual send.
+func (c *Client) PrepareChatRequest(body []byte, realm, uid string, meta ChatMeta) ([]byte, string, string, error) {
+	prepared, requested, effort, err := c.prepareBody(body, realm, uid, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(uid, meta), meta.Behavior)
+	if err == nil && meta.MaxPreparedBytes > 0 && int64(len(prepared)) > meta.MaxPreparedBytes {
+		return nil, requested, effort, ErrChatTooLarge
+	}
+	return prepared, requested, effort, err
+}
+
 // ChatStreamContext 同 ChatStream，但从 ctx 派生请求 context：调用方（handler）传入
 // r.Context() 后，客户端断连/请求取消会立即中断在途上游调用、释放连接与账号在途名额，
 // 不再空转到 IdleTimeout。ctx 为 nil 时回落 Background。成功流的 cancel 仍由
@@ -1944,7 +1955,10 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		ctx = context.Background()
 	}
 	prepStart := time.Now()
-	prepared, requested, effort, prepErr := c.prepareBody(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta), meta.Behavior)
+	prepared, requested, effort, prepErr := c.PrepareChatRequest(body, a.Realm(), a.UID, meta)
+	if errors.Is(prepErr, ErrChatTooLarge) {
+		return nil, http.StatusRequestEntityTooLarge, nil, prepErr
+	}
 	if prepErr != nil {
 		return nil, http.StatusBadRequest, []byte(prepErr.Error()), errors.Join(prepErr, &Error{Kind: ErrBadParams, Status: http.StatusBadRequest, Msg: prepErr.Error()})
 	}

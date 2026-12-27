@@ -105,51 +105,47 @@ func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 	return (*ToolValidation)(nil).Aggregate(r, repair)
 }
 
+// Only direct answers go back to the client. Tool arguments must stay masked.
+func AggregateHostedProbe(r io.Reader) (map[string]any, error) {
+	return new(ToolValidation).aggregate(r, nil, true)
+}
+
 func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[string]any, error) {
+	return v.aggregate(r, repair, false)
+}
+
+func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted bool) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
-		id, model     string
-		created       float64
-		content       strings.Builder
-		reasoning     strings.Builder
-		role          = "assistant"
-		finishReason  = "stop"
-		usage         map[string]any
-		gotAnyContent bool
-		validEvents   int
-		sawDone       bool // 上游显式发过 data: [DONE]（正常收尾）
-		sawFinish     bool // 上游显式给过非空 finish_reason（与默认值 "stop" 区分开）
-		batch         toolBatch
+		id, model    string
+		created      float64
+		content      strings.Builder
+		refusal      strings.Builder
+		reasoning    strings.Builder
+		role         = "assistant"
+		finishReason = "stop"
+		usage        map[string]any
+		validEvents  int
+		sawDone      bool // 上游显式发过 data: [DONE]（正常收尾）
+		sawFinish    bool // 上游显式给过非空 finish_reason（与默认值 "stop" 区分开）
+		batch        toolBatch
 		// frameErr 本流第一个业务错误帧（标准 error 帧或顶层 code/msg 帧）。
 		// 只在聚合体没有任何可交付产出时生效：有正文/推理/工具调用的流里，
 		// 迟到错误帧不能把已经生成的内容判死。
 		frameErr *StreamFrameError
 	)
-	// appendContent 是「已取到正文」（gotAnyContent latch）的唯一写入点：delta 与
-	// message 两路 content 都必须经此并入，规约只有一份（issue #142）——
-	//   S1 空串不算「已取到正文」、不占 latch 名额：OpenAI 风格 role-only 首帧
-	//      （delta.content=""）和整条空 message 帧是常态帧，若空串置位 latch，
-	//      后续真正文会被 message 回退分支的 !gotAnyContent 守卫静默拒绝；
-	//   S2 空串本身也无可追加字节，跳过 WriteString 与追加语义自洽。
-	appendContent := func(txt string) {
-		if txt == "" {
-			return
-		}
-		content.WriteString(txt)
-		gotAnyContent = true
-	}
-	// mergeMessageFields 把非 delta 的完整 message 内容并入聚合（message 是整条下发，
-	// 非流式拼接，content 只取一次）。role/reasoning_content/tool_calls 与 delta 分支
-	// 同构透出；content 同样置 gotAnyContent，与 delta 路径的 latch 语义一致
-	// （一帧整条 message 之后，后续 delta 帧不重复追加）。
-	mergeMessageFields := func(msg map[string]any) {
+	// 完整 message 只补 delta 尚未给出的字段；正文不能遮掉拒绝或推理。
+	mergeMessageFields := func(msg map[string]any, delta bool) {
 		if r2, ok := msg["role"].(string); ok && r2 != "" {
 			role = r2
 		}
-		if txt, ok := msg["content"].(string); ok {
-			appendContent(txt)
+		if txt, ok := msg["content"].(string); ok && (delta || content.Len() == 0) {
+			content.WriteString(txt)
 		}
-		if rc, ok := msg["reasoning_content"].(string); ok {
+		if s, ok := msg["refusal"].(string); ok && (delta || refusal.Len() == 0) {
+			refusal.WriteString(s)
+		}
+		if rc, ok := msg["reasoning_content"].(string); ok && (delta || reasoning.Len() == 0) {
 			reasoning.WriteString(rc)
 		}
 	}
@@ -186,10 +182,12 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 				for _, chunk := range chunks {
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
-					// 业务错误帧只登记、不污染聚合：是否有产出在循环结束后统一判
-					// （有正文/推理/工具调用的流照常交付，迟到错误帧只留痕）。
 					if frameErr == nil {
 						frameErr = streamFrameError(chunk)
+						// 托管探测尚未对外交付，错误不能被先前的片段掩盖。
+						if hosted && frameErr != nil {
+							return nil, frameErr
+						}
 					}
 					if v, ok := chunk["id"].(string); ok && id == "" {
 						id = v
@@ -217,26 +215,17 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 							}
 							batch.collect(c, sawFinish, len(ch), v != nil)
 							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
+								if hosted && sawFinish && fr != finishReason {
+									return nil, errors.New("conflicting hosted probe terminals")
+								}
 								finishReason = fr
 								sawFinish = true
 							}
 							if delta, ok := c["delta"].(map[string]any); ok {
-								if r2, ok := delta["role"].(string); ok && r2 != "" {
-									role = r2
-								}
-								if txt, ok := delta["content"].(string); ok {
-									appendContent(txt)
-								}
-								if rc, ok := delta["reasoning_content"].(string); ok {
-									reasoning.WriteString(rc)
-								}
+								mergeMessageFields(delta, true)
 							}
-							// 有的上游把完整消息放在 message 里（非 delta）：
-							// 整条并入（role/content/reasoning_content/tool_calls），
-							// 与 delta 分支同构。delta 已取过正文（gotAnyContent）则跳过
-							// （避免与 delta 路径重复拼接——PR #134 的 latch 语义）。
-							if msg, ok := c["message"].(map[string]any); ok && !gotAnyContent {
-								mergeMessageFields(msg)
+							if msg, ok := c["message"].(map[string]any); ok {
+								mergeMessageFields(msg, false)
 							}
 						}
 					}
@@ -247,7 +236,8 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 			break
 		}
 	}
-	if validEvents == 0 {
+	empty := content.Len() == 0 && refusal.Len() == 0 && reasoning.Len() == 0 && !batch.seen()
+	if validEvents == 0 || (hosted && !sawFinish && empty) {
 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
 		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
 		return nil, errEmptyStream
@@ -258,7 +248,7 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 	//
 	// 判据只认「正文/推理/工具调用全空」：只要上游真的产出过任何一项，就把内容
 	// 交给客户端（迟到错误帧最多记日志），绝不因为一个错误帧丢掉已生成的内容。
-	if frameErr != nil && !gotAnyContent && reasoning.Len() == 0 && !batch.seen() {
+	if frameErr != nil && empty {
 		return nil, frameErr
 	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
@@ -280,6 +270,9 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 		"role":    role,
 		"content": content.String(),
 	}
+	if refusal.Len() > 0 {
+		message["refusal"] = refusal.String()
+	}
 	if reasoning.Len() > 0 {
 		message["reasoning_content"] = reasoning.String()
 	}
@@ -290,8 +283,13 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 			finishReason = TruncationFinishReason
 		}
 	}
-	// 出站脱敏的占位符在回复侧换回原值（issue #378）
-	restoreAggregateMessage(message)
+	// A rejected batch is not a no-tool answer, even when its terminal is length.
+	if hosted && (v.Rejected || batch.mixedChoice || batch.seen() && refusal.Len() > 0) {
+		return nil, errors.New("invalid hosted probe batch")
+	}
+	if !hosted || !batch.seen() {
+		restoreAggregateMessage(message)
+	}
 	resp := map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
@@ -312,7 +310,7 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 		// （不臆造：单边有值无法合成可信的 total）。
 		resp["usage"] = normalizeUsageCacheAliases(ensureUsageTotal(usage))
 	}
-	if sawFinish && !batch.seen() && repair.Enabled() {
+	if sawFinish && refusal.Len() == 0 && !batch.seen() && repair.Enabled() {
 		repair.repairResponse(resp)
 	}
 	return resp, nil
@@ -787,6 +785,11 @@ func SynthesizeStream(w http.ResponseWriter, resp map[string]any, opts ...Stream
 	}
 	if s, _ := msg["content"].(string); s != "" {
 		if err := write(base(map[string]any{"content": s}, nil)); err != nil {
+			return err
+		}
+	}
+	if s, _ := msg["refusal"].(string); s != "" {
+		if err := write(base(map[string]any{"refusal": s}, nil)); err != nil {
 			return err
 		}
 	}

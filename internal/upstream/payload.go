@@ -173,8 +173,29 @@ func (c *Client) CheckHostedInput(body []byte, realm, model string, policy livec
 	if obj == nil {
 		return ErrLossyConversion
 	}
-	efforts, _ := EffortListing(realm, model, c.effortsSnapshot(realm)[model], "")
+	efforts, def := EffortListing(realm, model, c.effortsSnapshot(realm)[model], "")
+	if mi, _ := c.ModelCapabilities(realm, model); mi.SupportsReasoningSet && !mi.SupportsReasoning {
+		// Check both the requested and the effective settings on this disposable copy.
+		requested := needsReasoning(obj)
+		if policy.Allows(livecfg.Thinking) {
+			obj["model"] = model
+			applyEffortPolicy(obj, model, efforts, c.EffortPolicy(), realm)
+			injectThinking(obj, def)
+		}
+		if requested || needsReasoning(obj) {
+			return errors.New("selected model does not support reasoning")
+		}
+	}
 	return validateChatInput(obj, c.SanitizeFingerprints.Load(), realm, model, c.modelMaxOutSnapshot(realm)[model], efforts, policy)
+}
+
+func needsReasoning(obj map[string]any) bool {
+	th, _ := obj["thinking"].(map[string]any)
+	typ, _ := th["type"].(string)
+	summary, _ := obj["reasoning_summary"].(string)
+	effort := requestedEffort(obj)
+	return strings.EqualFold(strings.TrimSpace(typ), "enabled") || strings.EqualFold(strings.TrimSpace(typ), "adaptive") ||
+		effort != "" && !isOffEffort(effort) || summary != "" && !isOffEffort(summary)
 }
 
 // Validate and map constraints on the local decoded object before any history trim.

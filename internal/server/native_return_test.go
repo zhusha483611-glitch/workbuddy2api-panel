@@ -43,7 +43,7 @@ func TestNativeReturnScope(t *testing.T) {
 			t.Run(path+"/"+tc.name, func(t *testing.T) {
 				segments := []string{start + tc.tail + usage}
 				if tc.name == "hosted" {
-					segments = append([]string{testSeg2Text}, segments...)
+					segments = append([]string{webSearchCallStream()}, segments...)
 				}
 				h, reqs := fidelityHandler(t, false, segments...)
 				h.cfg.PseudoStream = path == "pseudo"
@@ -53,13 +53,15 @@ func TestNativeReturnScope(t *testing.T) {
 					w := httptest.NewRecorder()
 					ctx := context.WithValue(context.Background(), behaviorKey{}, &upstream.ChatBehavior{Policy: livecfg.HostedSearch})
 					r := httptest.NewRequestWithContext(ctx, "POST", "/v1/chat/completions", strings.NewReader(body))
-					h.serveChat(w, r, func(b []byte, realm string) []byte {
+					h.serveChat(w, r, func(ctx context.Context, b []byte, realm string) (hostedResult, error) {
 						obj := reqBody(t, string(b))
-						calls, _, _, err := h.hostedProbe(ctx, obj, obj["messages"].([]any), realm, webSearchToolName)
-						if err != nil || len(calls) != 0 {
+						msgs := obj["messages"].([]any)
+						calls, probe, _, err := h.hostedProbe(ctx, obj, msgs, realm, webSearchToolName)
+						if err != nil || len(calls) != 1 {
 							t.Fatalf("probe: %v %v", calls, err)
 						}
-						return b
+						body, err := h.hostedBody(obj, append(msgs, probe.message, toolResultMsg(calls[0].ID, "result")))
+						return hostedResult{body: body}, err
 					})
 					out = w.Body.String()
 				} else {

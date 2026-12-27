@@ -28,7 +28,8 @@ type pipeFake struct {
 	// imgResp 返回第 n 次（从 1 起）出图的 (HTTP 状态, body, 传输层错误)。
 	imgResp func(n int) (int, string, error)
 	// onImage 每次出图请求到达时调用（用来模拟客户端此刻断连）。
-	onImage func()
+	onImage  func()
+	imageCtx context.Context
 	// withLog 接上请求台账与来源采集（流水行才带 rid/src）。
 	withLog bool
 }
@@ -38,6 +39,7 @@ func (f *pipeFake) handler(accounts ...string) *Handler {
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			_, _ = io.ReadAll(r.Body)
 			if strings.HasPrefix(r.URL.Path, "/v2/images") {
+				f.imageCtx = r.Context()
 				n := int(f.imgCalls.Add(1))
 				if f.onImage != nil {
 					f.onImage()
@@ -88,17 +90,18 @@ func TestImageAugmentParallel(t *testing.T) {
 			f := &pipeFake{probe: strings.Replace(imageToolCallStream(), `]}}]}`, second+`]}}]}`, 1), imgResp: func(int) (int, string, error) { return 200, pipeImageOK, nil }}
 			h := f.handler("c1")
 			ctx := context.WithValue(context.Background(), behaviorKey{}, &upstream.ChatBehavior{Policy: livecfg.HostedImage})
-			body, items := h.imageAugment(ctx, []byte(`{"model":"glm-5.2","messages":[{"role":"user","content":"draw"}]}`), "cn")
+			result, err := h.imageAugment(ctx, []byte(`{"model":"glm-5.2","messages":[{"role":"user","content":"draw"}]}`), "cn")
+			body, items := result.body, result.items
 			if f.chatCalls.Load() != 1 {
 				t.Fatal("expected one probe")
 			}
 			if id == "call_1" {
-				if body != nil || items != nil || f.imgCalls.Load() != 0 {
+				if err == nil || body != nil || items != nil || f.imgCalls.Load() != 0 {
 					t.Fatal("duplicate ID accepted")
 				}
 				return
 			}
-			if len(items) != 1 || f.imgCalls.Load() != 1 || strings.Contains(string(body), "aGk=") {
+			if err != nil || len(items) != 1 || f.imgCalls.Load() != 1 || strings.Contains(string(body), "aGk=") {
 				t.Fatal("unexpected image count or image leaked")
 			}
 			msgs := anySlice(reqBody(t, string(body))["messages"])
@@ -176,6 +179,9 @@ func TestResponsesImageToolStreamDisconnectIs499(t *testing.T) {
 	f := &pipeFake{imgResp: func(int) (int, string, error) { return 200, pipeImageOK, nil }, onImage: cancel}
 	h := f.handler("c1")
 	rec := postImageToolReq(ctx, h, true)
+	if f.imageCtx == nil || f.imageCtx.Err() != context.Canceled {
+		t.Error("hosted image transport did not receive cancellation")
+	}
 	if rec.Code != 499 || strings.Contains(rec.Body.String(), "response.failed") {
 		t.Fatalf("流式断连应 499 且不写回程：code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -198,7 +204,8 @@ func TestImageGenerateNoReplay(t *testing.T) {
 				return tc.status, `{"code":502,"msg":"bad gateway"}`, tc.err
 			}}
 			h := f.handler("c1", "c2")
-			data, err := h.imageGenerate(context.Background(), map[string]any{"prompt": "x"})
+			realm, model := resolveModel(defaultImageModel)
+			data, err := h.imageGenerate(context.Background(), realm, model, "x")
 			if n := f.imgCalls.Load(); n != 1 || err == nil || data != nil {
 				t.Fatalf("应保留首次失败且不重放：出图 %d 次，err=%v", n, err)
 			}
@@ -212,7 +219,8 @@ func TestImageGenerateStopsOnProxyError(t *testing.T) {
 		return 0, "", &proxypool.Error{ProxyID: "p1", Reason: "dial failed"}
 	}}
 	h := f.handler("c1", "c2", "c3")
-	_, err := h.imageGenerate(context.Background(), map[string]any{"prompt": "x"})
+	realm, model := resolveModel(defaultImageModel)
+	_, err := h.imageGenerate(context.Background(), realm, model, "x")
 	if !proxypool.IsError(err) {
 		t.Fatalf("应透出代理池错误：%v", err)
 	}

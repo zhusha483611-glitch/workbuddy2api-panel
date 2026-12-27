@@ -23,6 +23,7 @@
 package upstream
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sort"
@@ -41,7 +42,11 @@ const (
 // ImageGenerations 文生图，返回上游 data 对象（OpenAI 形状，可直接透出）。
 // 复用 growthJSON：同 chatBase、同 BillingHeaders、同信封解码与 *Error 语义。
 func (c *Client) ImageGenerations(a *auth.Auth, body any) (json.RawMessage, error) {
-	return c.growthJSON(a, http.MethodPost, imagesPath, body)
+	return c.ImageGenerationsContext(context.Background(), a, body)
+}
+
+func (c *Client) ImageGenerationsContext(ctx context.Context, a *auth.Auth, body any) (json.RawMessage, error) {
+	return c.growthJSONContext(ctx, a, http.MethodPost, imagesPath, body)
 }
 
 // ImageEdits 图生图（image 为 data URL 数组），同样返回 OpenAI 形状的 data。

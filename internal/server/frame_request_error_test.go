@@ -82,8 +82,7 @@ func TestChatFirstFrameRequestErrorStopsRotation(t *testing.T) {
 }
 
 // TestProbeOnceStopsOnRequestLevelError 托管工具探测体错在请求本身（11129 工具定义不合规、
-// 11128 内容拦截等）时换号必然同样被拒，不再逐个试满 webSearchPickTries 个账号；
-// 账号级失败（5xx）仍照常换号。
+// 11128 内容拦截等）不换号；5xx 不能证明探测未被接受，也不能重放。
 func TestProbeOnceStopsOnRequestLevelError(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -92,7 +91,7 @@ func TestProbeOnceStopsOnRequestLevelError(t *testing.T) {
 	}{
 		{"11129", `{"code":11129,"msg":"invalid function call parameters"}`, 400, 1},
 		{"11128", `{"code":11128,"msg":"blocked by security policy"}`, 400, 1},
-		{"5xx 照常换号", `{"code":500,"msg":"boom"}`, 500, webSearchPickTries},
+		{"5xx 不重放", `{"code":500,"msg":"boom"}`, 500, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0

@@ -2,14 +2,15 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"strings"
+	"time"
 
+	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
@@ -20,8 +21,6 @@ const (
 	// webSearchMaxUses 客户端未给 max_uses 时的检索次数上限（延迟优先：每轮都是一次
 	// 完整上游调用 + 一次检索，Claude Code 自己也会给 max_uses）。
 	webSearchMaxUses = 3
-	// webSearchPickTries 探测取号上限，检索本身不重放。
-	webSearchPickTries = 3
 )
 
 // serverSearchTool 客户端声明且本网关有执行器的服务端工具。
@@ -51,66 +50,123 @@ func toolProbeFunction(name string) map[string]any {
 	}}
 }
 
-// nil means no augmentation. A non-nil empty body plus an error is fatal:
-// adapters must stop, never fall back to a fresh generation on the original body.
-func searchFailure(err error) ([]byte, []any) { return []byte{}, []any{err} }
+type probeResponse struct {
+	resp, message map[string]any
+	uid, nick     string
+	meta          upstream.ChatMeta
+	started       time.Time
+}
 
-func (h *Handler) searchAugment(ctx context.Context, chat []byte, realm string, tool serverSearchTool) ([]byte, []any) {
-	if tool.Name != webSearchToolName || !chatBehavior(ctx).Policy.Allows(livecfg.HostedSearch) {
-		return nil, nil
+// A probe can finish the turn, including after one or more tool results.
+type hostedResult struct {
+	body   []byte // only the paired history, never the final answer
+	items  []any
+	answer *probeResponse
+}
+
+type hostedAugment func(context.Context, []byte, string) (hostedResult, error)
+type hostedMetaKey struct{}
+type hostedMeta struct {
+	chat      upstream.ChatMeta
+	stickyUID string
+}
+
+func (h *Handler) hostedByteLimit() int64 {
+	if n := h.cfg.Shape.MaxBytes; n > 0 {
+		return min(n, h.maxPayload())
 	}
-	var obj map[string]any
-	dec := json.NewDecoder(bytes.NewReader(chat))
-	dec.UseNumber()
-	if err := dec.Decode(&obj); err != nil {
-		return searchFailure(err)
-	}
-	msgs, _ := obj["messages"].([]any)
-	limit := tool.MaxUses
-	if limit < 0 {
-		return searchFailure(errors.New("invalid web_search max_uses"))
-	}
-	if limit == 0 || limit > webSearchMaxUses {
-		limit = webSearchMaxUses
-	}
-	var done []searchDone
-	for len(done) < limit {
-		calls, next, bare, err := h.hostedProbe(ctx, obj, msgs, realm, tool.Name)
-		if err != nil {
-			return searchFailure(err)
-		}
-		if len(calls) == 0 {
-			break
-		}
-		if len(calls) > limit-len(done) {
-			return searchFailure(errors.New("web_search batch exceeds max_uses"))
-		}
-		msgs = next
-		// A required selection applies to the first turn, not every follow-up.
-		if obj["tool_choice"] != "auto" {
-			delete(obj, "tool_choice")
-		}
-		for _, c := range calls {
-			if err := ctx.Err(); err != nil {
-				return searchFailure(err)
-			}
-			text, results := h.searchText(ctx, realm, bare, c.Query)
-			if err := ctx.Err(); err != nil {
-				return searchFailure(err)
-			}
-			done = append(done, searchDone{searchCall: c, Results: results})
-			msgs = append(msgs, toolResultMsg(c.ID, text))
-		}
-	}
-	if len(done) == 0 {
-		return nil, nil
-	}
+	return h.maxPayload()
+}
+
+func (h *Handler) hostedBody(obj map[string]any, msgs []any) ([]byte, error) {
 	obj["messages"] = msgs
 	b, err := json.Marshal(obj)
 	if err != nil {
-		return searchFailure(err)
+		return nil, err
 	}
-	return b, searchPrelude(tool.Name, done)
+	if int64(len(b)) > h.maxPayload() || h.cfg.Shape.overBudget(b) {
+		return nil, upstream.ErrChatTooLarge
+	}
+	return b, nil
+}
+
+// Before an external action, include the next declaration (if any) and all wire metadata.
+func (h *Handler) hostedReceipt(obj map[string]any, msgs []any, realm string, probe *probeResponse, moreSearch bool) ([]byte, error) {
+	if moreSearch {
+		obj = maps.Clone(obj)
+		obj["model"], obj["tools"], obj["stream"] = probe.meta.Model, []any{toolProbeFunction(webSearchToolName)}, false
+	}
+	b, err := h.hostedBody(obj, msgs)
+	if err != nil {
+		return nil, err
+	}
+	_, _, _, err = h.cfg.Upstream.PrepareChatRequest(b, realm, probe.uid, probe.meta)
+	return b, err
+}
+
+func (h *Handler) searchAugment(ctx context.Context, chat []byte, realm string, tool serverSearchTool) (hostedResult, error) {
+	if tool.Name != webSearchToolName || !chatBehavior(ctx).Policy.Allows(livecfg.HostedSearch) {
+		return hostedResult{}, errors.New("hosted search not authorized")
+	}
+	var obj map[string]any
+	if err := decodeRequestObject(chat, &obj); err != nil {
+		return hostedResult{}, err
+	}
+	msgs, _ := obj["messages"].([]any)
+	limit := tool.MaxUses
+	if limit < 0 || limit > webSearchMaxUses {
+		return hostedResult{}, errors.New("invalid web_search max_uses")
+	}
+	if limit == 0 {
+		limit = webSearchMaxUses
+	}
+	var out hostedResult
+	var done []searchDone
+	for len(done) < limit {
+		calls, probe, bare, err := h.hostedProbe(ctx, obj, msgs, realm, tool.Name)
+		if err != nil {
+			return hostedResult{}, err
+		}
+		if len(calls) == 0 {
+			out.answer = probe
+			break
+		}
+		if len(calls) > limit-len(done) {
+			return hostedResult{}, errors.New("web_search batch exceeds max_uses")
+		}
+		if obj["tool_choice"] != "auto" {
+			delete(obj, "tool_choice")
+		}
+		// Reserve the whole batch's pairing overhead before the first search.
+		msgs = append(msgs, probe.message)
+		base := len(msgs)
+		// Even an empty result has a prefix; the failure receipt is longer.
+		minimum := formatSearchResults(upstream.SearchResponse{})
+		for _, c := range calls {
+			msgs = append(msgs, toolResultMsg(c.ID, minimum))
+		}
+		moreSearch := len(done)+len(calls) < limit
+		for i, c := range calls {
+			if err := ctx.Err(); err != nil {
+				return hostedResult{}, err
+			}
+			if _, err := h.hostedReceipt(obj, msgs, realm, probe, moreSearch); err != nil {
+				return hostedResult{}, err
+			}
+			text, results := h.searchText(ctx, realm, bare, c.Query)
+			if err := ctx.Err(); err != nil {
+				return hostedResult{}, err
+			}
+			msgs[base+i] = toolResultMsg(c.ID, text)
+			done = append(done, searchDone{searchCall: c, Results: results})
+		}
+		out.body, err = h.hostedBody(obj, msgs)
+		if err != nil {
+			return hostedResult{}, err
+		}
+	}
+	out.items = searchPrelude(tool.Name, done)
+	return out, nil
 }
 
 // probeFunctionDescription 探测工具的描述：两种托管工具各一句，模型才知道该写什么参数。
@@ -127,7 +183,7 @@ func probeFunctionDescription(name string) string {
 // hostedProbe 一轮「让模型自己写参数」的非流式探测：把托管工具声明成 function 送上去，
 // 取回它对本工具的调用（web_search / image_generation 共用）。err 非 nil 表示探测失败，
 // calls 为空且无错误表示模型这一轮没打算用该工具。
-func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []any, realm, toolName string) (calls []searchCall, probeMsgs []any, bare string, err error) {
+func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []any, realm, toolName string) (calls []searchCall, result *probeResponse, bare string, err error) {
 	// realm 前缀是网关侧路由协议：出站与选号一律用裸模型名（与 chat 路径同一口径，
 	// 否则上游对带前缀的名字回 11102「model ... service info not found」）。
 	_, bare = resolveModel(asString(obj["model"]))
@@ -140,11 +196,12 @@ func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []an
 	if tools := anySlice(obj["tools"]); obj["tools"] != nil && (tools == nil || len(tools) > 0) || obj["functions"] != nil {
 		return nil, nil, bare, errors.New("invalid or mixed hosted tool request")
 	}
-	if toolName == webSearchToolName && !chatBehavior(ctx).Policy.Allows(livecfg.HostedSearch) {
-		return nil, nil, bare, errors.New("hosted search not authorized")
+	policy := chatBehavior(ctx).Policy
+	if toolName == webSearchToolName && !policy.Allows(livecfg.HostedSearch) || toolName == imageToolName && !policy.Allows(livecfg.HostedImage) {
+		return nil, nil, bare, errors.New("hosted tool not authorized")
 	}
 	probe := maps.Clone(obj)
-	probe["model"], probe["messages"], probe["tools"], probe["stream"] = bare, msgs, []any{toolProbeFunction(toolName)}, false
+	probe["model"], probe["tools"], probe["stream"] = bare, []any{toolProbeFunction(toolName)}, false
 	if choice, set := obj["tool_choice"]; set && choice != "auto" && choice != "required" {
 		m, _ := choice.(map[string]any)
 		fn, _ := m["function"].(map[string]any)
@@ -160,18 +217,18 @@ func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []an
 	if !ok && obj["parallel_tool_calls"] != nil {
 		return nil, nil, bare, errors.New("invalid parallel_tool_calls")
 	}
-	pb, err := json.Marshal(probe)
+	pb, err := h.hostedBody(probe, msgs)
 	if err != nil {
 		return nil, nil, bare, err
 	}
-	msg, err := h.probeOnce(ctx, realm, bare, pb)
+	result, err = h.probeOnce(ctx, realm, bare, pb)
 	if err != nil {
 		return nil, nil, bare, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, bare, err
 	}
-	calls, err = toolCalls(msg, toolName, msgs)
+	calls, err = toolCalls(result.message, toolName, msgs)
 	if err != nil {
 		return nil, nil, bare, err
 	}
@@ -181,7 +238,7 @@ func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []an
 	if len(calls) == 0 && obj["tool_choice"] != nil && obj["tool_choice"] != "auto" {
 		return nil, nil, bare, errors.New("required hosted call missing")
 	}
-	return calls, append(append([]any{}, msgs...), msg), bare, nil
+	return calls, result, bare, nil
 }
 
 // toolResultMsg 探测轮里的一条工具结果（回填给模型看的那一半）。
@@ -308,49 +365,60 @@ func anySlice(v any) []any {
 	return nil
 }
 
-// probeOnce 一次非流式探测（托管工具探测轮共用）：上游只认流式，故按 SSE 聚合成整条响应后取
-// choices[0].message（与 /v1/chat/completions 的 stream:false 同径）。
-func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byte) (map[string]any, error) {
-	tried := map[string]bool{}
-	var lastErr error
-	for i := 0; i < webSearchPickTries; i++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, model, realm)
-		if err := ctx.Err(); err != nil {
-			return nil, err
+// The lease covers the transport and response body, not the next hosted operation.
+func (h *Handler) acquireHosted(realm, model, stickyUID string, cost float64) *auth.Auth {
+	excluded := h.cfg.ModelLimits.ExcludedAccounts(realm, model)
+	if stickyUID != "" && !excluded[stickyUID] {
+		a := h.cfg.Pool.PickByUIDForModel(stickyUID, model)
+		if a != nil && a.Realm() == realm && h.cfg.Pool.Acquire(a.UID) {
+			return a
 		}
-		if a == nil {
-			break
-		}
-		tried[a.UID] = true
-		// AgentType=auxiliary：web_search 工具的内部探测调用（非用户主对话）。
-		rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary, Behavior: chatBehavior(ctx)}, nil)
-		if err != nil {
-			lastErr = err
-			var ue *upstream.Error
-			if !errors.As(err, &ue) {
-				return nil, err
-			}
-			if ue != nil {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
-				// 请求级错误（11129 工具定义不合规、11128 内容拦截等）错在探测体本身，换号必然
-				// 同样被拒：再试两个号只是多打两次上游、多记两笔渠道拦截。
-				if _, ok := requestErrorCodes[ue.Kind]; ok {
-					break
-				}
-			}
-			continue
-		}
-		obj, aerr := upstream.Aggregate(rc)
-		_ = rc.Close()
-		if aerr != nil {
-			return nil, aerr
-		}
-		return firstChoiceMessage(obj)
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("没有可用的 %s 账号", realm)
+	a := h.cfg.Pool.PickExcludingForRealmCost(excluded, model, realm, cost)
+	if a == nil || !h.cfg.Pool.Acquire(a.UID) {
+		return nil
 	}
-	return nil, lastErr
+	return a
+}
+
+func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byte) (*probeResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	route, _ := ctx.Value(hostedMetaKey{}).(hostedMeta)
+	a := h.acquireHosted(realm, model, route.stickyUID, 0)
+	if a == nil {
+		return nil, fmt.Errorf("没有可用的 %s 账号", realm)
+	}
+	defer h.cfg.Pool.Release(a.UID)
+	started := time.Now()
+	meta := route.chat
+	if meta.Behavior == nil {
+		meta.Behavior = chatBehavior(ctx)
+		meta.MaxPreparedBytes = h.hostedByteLimit()
+	}
+	meta.AgentType, meta.Model = upstream.AgentTypeAuxiliary, model
+	rc, status, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", meta, nil)
+	if err != nil {
+		var ue *upstream.Error
+		if errors.As(err, &ue) {
+			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
+		}
+		return nil, err
+	}
+	if rc == nil {
+		return nil, fmt.Errorf("hosted probe failed: HTTP %d", status)
+	}
+	defer rc.Close()
+	obj, err := upstream.AggregateHostedProbe(rc)
+	if err != nil {
+		return nil, err
+	}
+	msg, err := firstChoiceMessage(obj)
+	if err != nil {
+		return nil, err
+	}
+	return &probeResponse{resp: obj, message: msg, uid: a.UID, nick: a.Nickname, meta: meta, started: started}, nil
 }
 
 func firstChoiceMessage(obj map[string]any) (map[string]any, error) {
@@ -360,17 +428,21 @@ func firstChoiceMessage(obj map[string]any) (map[string]any, error) {
 	}
 	c, _ := ch[0].(map[string]any)
 	m, _ := c["message"].(map[string]any)
-	want := "stop"
+	if m["role"] != "assistant" {
+		return nil, errors.New("invalid hosted probe role")
+	}
 	if m["tool_calls"] != nil {
 		calls := anySlice(m["tool_calls"])
-		if len(calls) == 0 {
+		if len(calls) == 0 || c["finish_reason"] != "tool_calls" {
 			return nil, errors.New("invalid hosted tool batch")
 		}
 		m["tool_calls"] = calls
-		want = "tool_calls"
-	}
-	if m["role"] != "assistant" || c["finish_reason"] != want {
-		return nil, errors.New("invalid hosted probe terminal")
+	} else {
+		switch c["finish_reason"] {
+		case "stop", "length", "max_tokens", "content_filter":
+		default:
+			return nil, errors.New("invalid hosted probe terminal")
+		}
 	}
 	return m, nil
 }
@@ -378,10 +450,11 @@ func firstChoiceMessage(obj map[string]any) (map[string]any, error) {
 // Never put upstream error bodies (possibly containing credentials) in tool history.
 func (h *Handler) searchText(ctx context.Context, realm, model, query string) (string, []upstream.SearchResult) {
 	const failure = "检索失败（上游检索接口不可用）。"
-	a := h.cfg.Pool.PickExcludingForRealm(nil, model, realm)
+	a := h.acquireHosted(realm, model, "", 0)
 	if a == nil {
 		return failure, nil
 	}
+	defer h.cfg.Pool.Release(a.UID)
 	raw, err := h.cfg.Upstream.Search(ctx, a, query, upstream.WebSearchDefaultMaxResults)
 	if err != nil {
 		var ue *upstream.Error

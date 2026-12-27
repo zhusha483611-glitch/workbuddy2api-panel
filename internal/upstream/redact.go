@@ -221,7 +221,7 @@ func maskOutboundMessages(obj map[string]any) {
 			v, _ := mapContentText(c, func(s string) string { return maskPromptText(cfg, s) })
 			m["content"] = v
 		}
-		for _, k := range []string{"reasoning_content", "reasoning"} {
+		for _, k := range []string{"reasoning_content", "reasoning", "refusal"} {
 			if s, ok := m[k].(string); ok {
 				m[k] = maskPromptText(cfg, s)
 			}
@@ -244,6 +244,12 @@ func maskOutboundMessages(obj map[string]any) {
 	}
 }
 
+func decodeRedactedArgs(s string, v *any) bool {
+	d := json.NewDecoder(strings.NewReader(s))
+	d.UseNumber()
+	return d.Decode(v) == nil && strings.TrimSpace(s[d.InputOffset():]) == ""
+}
+
 // maskJSONArgs 对字符串化的 JSON（arguments）按字符串值脱敏；解析不了就当纯文本处理。
 func maskJSONArgs(s string, cfg *redactConfig) string {
 	if s == "" {
@@ -251,7 +257,7 @@ func maskJSONArgs(s string, cfg *redactConfig) string {
 	}
 	f := func(x string) string { return maskPromptText(cfg, x) }
 	var v any
-	if json.Unmarshal([]byte(s), &v) == nil {
+	if decodeRedactedArgs(s, &v) {
 		mapJSONStringsValue(v, f)
 		if out, err := json.Marshal(v); err == nil {
 			return string(out)
@@ -322,7 +328,7 @@ func restoreJSONArgs(s string) string {
 		return s
 	}
 	var v any
-	if json.Unmarshal([]byte(s), &v) != nil {
+	if !decodeRedactedArgs(s, &v) {
 		return restoreTextJSON(s)
 	}
 	mapJSONStringsValue(v, restoreText)
@@ -338,7 +344,7 @@ func restoreAggregateMessage(message map[string]any) {
 	if !redactActiveFlag.Load() {
 		return
 	}
-	for _, k := range []string{"content", "reasoning_content", "reasoning"} {
+	for _, k := range []string{"content", "reasoning_content", "reasoning", "refusal"} {
 		if s, ok := message[k].(string); ok {
 			message[k] = restoreText(s)
 		}

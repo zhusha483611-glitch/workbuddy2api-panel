@@ -244,14 +244,9 @@ func (h *Handler) imageModel(model string) (string, string, error) {
 // 与 HTTP 入口共享模型、选号与记账口径，但托管出图不换号重放。
 //
 // 流水行自成一行，带该 Responses 请求的 rid/IP/UA 以便对账；不碰 tr.stat（那是对话
-// 本身的统计对象，归 chatCompletions）。客户端断连后不再起新的出图尝试；已经发出去的
-// 那次不取消——上游多半照扣，取消只会让回执丢失、账本少记。
-func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte, error) {
-	realm, bare, err := h.imageModel(asString(req["model"]))
-	if err != nil {
-		return nil, err
-	}
-	req["model"] = bare
+// 本身的统计对象，归 chatCompletions）。取消传至上游，已收到的用量仍记账。
+func (h *Handler) imageGenerate(ctx context.Context, realm, bare, prompt string) ([]byte, error) {
+	req := map[string]any{"model": bare, "prompt": prompt}
 	out, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -270,14 +265,15 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 		st.status, st.outcome = 499, reqlog.OutcomeInterrupted
 		return nil, err
 	}
-	a := h.cfg.Pool.PickExcludingForRealmCost(nil, bare, realm, imageCostEstimate)
+	a := h.acquireHosted(realm, bare, "", imageCostEstimate)
 	if a == nil {
 		st.status = http.StatusBadGateway
 		return nil, fmt.Errorf("没有可用的 %s 账号", realm)
 	}
+	defer h.cfg.Pool.Release(a.UID)
 	st.uid, st.nick, st.attempts = a.UID, a.Nickname, 1
 	// 传输失败或 5xx 也可能已经扣费，不能换号再生成。
-	data, err := h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
+	data, err := h.cfg.Upstream.ImageGenerationsContext(ctx, a, json.RawMessage(out))
 	if err == nil {
 		recordImageUsage(h, st, realm, a.UID, bare, modelRate, data, req, st.start)
 		return data, nil

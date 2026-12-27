@@ -105,9 +105,9 @@ func TestMessagesWebSearchToolRuns(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	// ① 三轮：探测（模型要检索）→ 探测（看到结果后作答，不再要检索）→ 最终流式答案
-	if f.chatCalls != 3 {
-		t.Fatalf("chat 调用 %d 次，want 3（探测×2 + 最终答案）", f.chatCalls)
+	// ① 第二轮看到结果后已作答，不得重新生成。
+	if f.chatCalls != 2 {
+		t.Fatalf("chat 调用 %d 次，want 2", f.chatCalls)
 	}
 	// ② 探测轮带上了 web_search 的 function 声明（模型才可能发起检索）
 	var probe map[string]any
@@ -133,10 +133,9 @@ func TestMessagesWebSearchToolRuns(t *testing.T) {
 	if len(msgs) != 3 || msgs[1].(map[string]any)["role"] != "assistant" || msgs[2].(map[string]any)["role"] != "tool" || msgs[2].(map[string]any)["tool_call_id"] != "call_1" || !upstream.ValidChatHistory(msgs) || !strings.Contains(last, "http://scjdglj.gxzf.example/1.shtml") || !strings.Contains(last, "每年一次年度综合检查") {
 		t.Fatalf("最终调用未注入检索结果: %v", last)
 	}
-	// ⑥ 最终调用不得再带 web_search 声明——否则模型可能回一个服务端 tool_use，
-	//    而客户端（Claude Code）会把它当自己的工具去执行。
-	if bodyHasTool(final, "web_search") {
-		t.Fatalf("最终调用仍带 web_search 声明: %v", final["tools"])
+	// ⑥ 还有检索额度时允许上游继续选择检索，不能把服务端调用下发给客户端。
+	if !bodyHasTool(final, "web_search") || !strings.Contains(rec.Body.String(), "你好") {
+		t.Fatalf("未保留第二轮声明或答案: %v", final["tools"])
 	}
 	// ⑦ 客户端看到正常 Anthropic 流；检索过程以 server_tool_use + web_search_tool_result 回报
 	blocks, body := sseBlocks(t, rec.Body.String())
@@ -382,8 +381,8 @@ func TestResponsesHostedWebSearchExecutes(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if f.chatCalls != 3 {
-		t.Fatalf("chat 调用 %d 次，want 3（探测×2 + 最终答案）", f.chatCalls)
+	if f.chatCalls != 2 || !strings.Contains(rec.Body.String(), "你好") {
+		t.Fatalf("chat 调用 %d 次，want 2 并直接交付第二轮答案", f.chatCalls)
 	}
 	if len(f.searchQ) != 1 || f.searchQ[0] != "玉林 电梯 维保" {
 		t.Fatalf("检索词 %v（应为模型写的词）", f.searchQ)
@@ -391,8 +390,8 @@ func TestResponsesHostedWebSearchExecutes(t *testing.T) {
 	// 托管工具不得原样留在上游 tools 里：上游收下不报错但也不会执行（空转）。
 	var final map[string]any
 	_ = decodeJSON(f.chatBodies[len(f.chatBodies)-1], &final)
-	if bodyHasTool(final, "web_search") {
-		t.Fatalf("托管 web_search 仍被透传给上游: %v", final["tools"])
+	if !bodyHasTool(final, "web_search") || strings.Contains(f.chatBodies[1], `"type":"web_search"`) {
+		t.Fatalf("第二轮应只带 function 声明: %v", final["tools"])
 	}
 	if !strings.Contains(lastMessage(final), "http://scjdglj.gxzf.example/1.shtml") {
 		t.Fatalf("未注入检索结果: %v", lastMessage(final))
@@ -419,7 +418,7 @@ func TestResponsesWithoutHostedSearchSkipsProbe(t *testing.T) {
 }
 
 // TestHostedWebSearchSwitchOffSkipsProbe features.hosted_web_search_enabled=false：
-// 客户端照旧声明托管 web_search，网关也不探测/不检索，直接一趟上游（issue #396）。
+// 不能执行也不能静默丢弃声明，网关明确拒绝且不发起探测。
 func TestHostedWebSearchSwitchOffSkipsProbe(t *testing.T) {
 	for _, tc := range []struct{ name, path, body string }{
 		{"responses", "/v1/responses",
@@ -433,10 +432,10 @@ func TestHostedWebSearchSwitchOffSkipsProbe(t *testing.T) {
 			Policy: livecfg.HostedSearch, Live: livecfg.New(livecfg.Snapshot{WebSearchOff: true})})
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
-		if rec.Code != 200 {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), `"error"`) {
 			t.Fatalf("%s: code=%d body=%s", tc.name, rec.Code, rec.Body.String())
 		}
-		if f.chatCalls != 1 || len(f.searchQ) != 0 {
+		if f.chatCalls != 0 || len(f.searchQ) != 0 {
 			t.Fatalf("%s: 关了托管搜索仍探测: chatCalls=%d searchQ=%v", tc.name, f.chatCalls, f.searchQ)
 		}
 	}

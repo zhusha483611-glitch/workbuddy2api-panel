@@ -64,7 +64,8 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if len(srv) > 0 && !h.cfg.Policy.Allows(livecfg.HostedSearch) || meta.imageTool && !chatBehavior(r.Context()).Policy.Allows(livecfg.HostedImage) {
+	policy := chatBehavior(r.Context()).Policy
+	if len(srv) > 0 && !policy.Allows(livecfg.HostedSearch) || meta.imageTool && !policy.Allows(livecfg.HostedImage) {
 		writeOpenAIError(w, 400, "invalid_request", "hosted tool is not authorized")
 		return
 	}
@@ -92,42 +93,43 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 			cancel: cancel,
 		}) // 返回值忽略：超限时 begin 自己打 WARN，本轮照常跑
 	}
-	var augment func([]byte, string) []byte
+	var augment hostedAugment
 	if len(srv) > 0 || meta.imageTool {
-		augment = func(body []byte, realm string) []byte {
-			var augmented []byte
-			var items []any
+		augment = func(ctx context.Context, body []byte, realm string) (hostedResult, error) {
+			var result hostedResult
+			var err error
 			if len(srv) > 0 {
-				augmented, items = h.searchAugment(ctx, body, realm, srv[0])
+				result, err = h.searchAugment(ctx, body, realm, srv[0])
 			} else {
-				augmented, items = h.imageAugment(ctx, body, realm)
+				result, err = h.imageAugment(ctx, body, realm)
 			}
 			if ctx.Err() != nil {
 				rw.abort(499)
-				return []byte{}
+				return hostedResult{}, ctx.Err()
 			}
-			if augmented != nil {
-				if len(augmented) == 0 {
-					return augmented
-				}
+			if err != nil {
+				return hostedResult{}, err
+			}
+			rw.probeAnswer = result.answer != nil
+			if result.body != nil {
 				if st.enabled {
 					// Only the actual assistant/tool suffix is replayable. Public receipt items are inert.
 					var before, after struct {
 						Messages []json.RawMessage `json:"messages"`
 					}
-					if json.Unmarshal(body, &before) != nil || json.Unmarshal(augmented, &after) != nil || len(after.Messages) <= len(before.Messages) {
-						return []byte{}
+					if json.Unmarshal(body, &before) != nil || json.Unmarshal(result.body, &after) != nil || len(after.Messages) <= len(before.Messages) {
+						return hostedResult{}, errors.New("missing hosted tool history")
 					}
 					for _, raw := range after.Messages[len(before.Messages):] {
 						meta.hostedHistory = append(meta.hostedHistory, raw)
 					}
 				}
-				body, meta.preItems = augmented, items
+				meta.preItems = result.items
 				if len(srv) > 0 {
-					meta.preItems = responsesSearchItems(items)
+					meta.preItems = responsesSearchItems(result.items)
 				}
 			}
-			return body
+			return result, nil
 		}
 	}
 	if ctx.Err() != nil {
@@ -161,7 +163,7 @@ func responsesSearchItems(blocks []any) []any {
 	return items
 }
 
-func decodeResponsesRequest(src []byte, obj *map[string]any) error {
+func decodeRequestObject(src []byte, obj *map[string]any) error {
 	dec := json.NewDecoder(bytes.NewReader(src))
 	dec.UseNumber()
 	if err := dec.Decode(obj); err != nil {
@@ -175,7 +177,7 @@ func decodeResponsesRequest(src []byte, obj *map[string]any) error {
 
 func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, error) {
 	var obj map[string]any
-	if err := decodeResponsesRequest(src, &obj); err != nil {
+	if err := decodeRequestObject(src, &obj); err != nil {
 		return nil, nil, nil, err
 	}
 	out := map[string]any{}
@@ -997,11 +999,26 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 		default:
 			return nil
 		}
-		content := convertContent(m["content"])
+		rawContent := m["content"]
+		var refusal string
+		if parts, ok := rawContent.([]any); role == "assistant" && ok && len(parts) > 0 {
+			last, _ := parts[len(parts)-1].(map[string]any)
+			if last["type"] == "refusal" {
+				refusal, ok = last["refusal"].(string)
+				if !ok || refusal == "" {
+					return nil
+				}
+				rawContent = parts[:len(parts)-1]
+			}
+		}
+		content := convertContent(rawContent)
 		if content == nil && !(role == "assistant" && m["content"] == nil && m["tool_calls"] != nil) {
 			return nil
 		}
 		msg := map[string]any{"role": role, "content": content}
+		if refusal != "" {
+			msg["refusal"] = refusal
+		}
 		if name, ok := m["name"].(string); ok {
 			msg["name"] = name
 		}
@@ -1157,6 +1174,17 @@ func asContentString(v any) string {
 	}
 }
 
+func responseParts(text, refusal string) []any {
+	var parts []any
+	if text != "" || refusal == "" {
+		parts = append(parts, map[string]any{"type": "output_text", "text": text})
+	}
+	if refusal != "" {
+		parts = append(parts, map[string]any{"type": "refusal", "refusal": refusal})
+	}
+	return parts
+}
+
 func chatCompletionToResponse(obj map[string]any, meta *responsesMeta) map[string]any {
 	id, _ := obj["id"].(string)
 	model, _ := obj["model"].(string)
@@ -1196,7 +1224,8 @@ func chatCompletionToResponse(obj map[string]any, meta *responsesMeta) map[strin
 			})
 		}
 		content, _ := msg["content"].(string)
-		if content != "" || len(tcs) == 0 {
+		refusal, _ := msg["refusal"].(string)
+		if content != "" || refusal != "" || len(tcs) == 0 {
 			phase := "final_answer"
 			if len(tcs) > 0 {
 				phase = "commentary"
@@ -1207,7 +1236,7 @@ func chatCompletionToResponse(obj map[string]any, meta *responsesMeta) map[strin
 				"status":  status,
 				"phase":   phase,
 				"role":    "assistant",
-				"content": []any{map[string]any{"type": "output_text", "text": content}},
+				"content": responseParts(content, refusal),
 			})
 		}
 		for _, item := range items {
@@ -1373,6 +1402,7 @@ type responsesWriter struct {
 	x                  streamState
 	meta               *responsesMeta
 	allowReasoningOnly bool // 声明 SendToUser 等显式外发工具的 Agent 允许合法静默思考收尾
+	probeAnswer        bool // A no-call probe is the final assistant turn, even without visible text.
 	aborted            bool // 客户端已走：finish 什么都不写（否则流式会补一条 200 + response.failed，被记成成功）
 	// state / store 有状态请求的解析结果与档案表；state 为 nil 或 enabled=false 时
 	// 所有存档动作都是 no-op，行为与旧版一致。
@@ -1444,7 +1474,7 @@ type streamState struct {
 	messageOpen, textOpen      bool
 	messageIdx                 int
 	msgID                      string
-	messageText                strings.Builder
+	messageText, refusal       strings.Builder
 	tools                      map[int]*toolAcc
 	toolOrder                  []int
 	usage                      map[string]any
@@ -1561,7 +1591,7 @@ func (w *responsesWriter) flushJSON() {
 	// 非流式同一条判据：只有思考、没有正文与工具调用 → 502 让客户端重试，不再回
 	// 一个「成功但内容为空」的 Responses 对象（客户端会把空 output 当模型没话说的
 	// 正常收尾）。流式侧见 emitCompleted 的同名判定。
-	if resp["status"] != "incomplete" && !w.allowReasoningOnly && responsesReasoningOnly(raw) {
+	if resp["status"] != "incomplete" && !w.allowReasoningOnly && !w.probeAnswer && responsesReasoningOnly(raw) {
 		log.Printf("WARN: [responses] 非流式：上游只返回思考、正文与工具调用皆空 → 502 empty_reasoning_only（交客户端重试）")
 		w.discardRecord()
 		writeOpenAIError(w.ResponseWriter, http.StatusBadGateway, "empty_reasoning_only",
@@ -1593,7 +1623,8 @@ func responsesReasoningOnly(raw []byte) bool {
 		Output []struct {
 			Type    string `json:"type"`
 			Content []struct {
-				Text string `json:"text"`
+				Text    string `json:"text"`
+				Refusal string `json:"refusal"`
 			} `json:"content"`
 		} `json:"output"`
 		OutputText string `json:"output_text"`
@@ -1611,7 +1642,7 @@ func responsesReasoningOnly(raw []byte) bool {
 			hasReasoning = true
 		case "message":
 			for _, c := range it.Content {
-				if strings.TrimSpace(c.Text) != "" {
+				if strings.TrimSpace(c.Text) != "" || c.Refusal != "" {
 					return false
 				}
 			}
@@ -1737,6 +1768,9 @@ func (w *responsesWriter) handleChunk(obj map[string]any) error {
 				return err
 			}
 		}
+		if s, _ := delta["refusal"].(string); s != "" {
+			w.x.refusal.WriteString(s)
+		}
 		if tcs, ok := delta["tool_calls"].([]any); len(tcs) > 0 {
 			if w.x.finish != "" {
 				w.x.invalidTool = true
@@ -1828,6 +1862,17 @@ func (w *responsesWriter) ensureMessageText() error {
 	if w.x.textOpen {
 		return nil
 	}
+	if err := w.ensureMessage(); err != nil {
+		return err
+	}
+	w.x.textOpen = true
+	return w.emit("response.content_part.added", map[string]any{
+		"item_id": w.x.msgID, "output_index": w.x.messageIdx, "content_index": 0,
+		"part": map[string]any{"type": "output_text", "text": ""},
+	})
+}
+
+func (w *responsesWriter) ensureMessage() error {
 	if !w.x.messageOpen {
 		w.x.messageIdx = w.nextIdx()
 		w.x.msgID = fmt.Sprintf("msg_%s_%d", w.x.id, w.x.messageIdx)
@@ -1845,13 +1890,7 @@ func (w *responsesWriter) ensureMessageText() error {
 			return err
 		}
 	}
-	w.x.textOpen = true
-	return w.emit("response.content_part.added", map[string]any{
-		"item_id":       w.x.msgID,
-		"output_index":  w.x.messageIdx,
-		"content_index": 0,
-		"part":          map[string]any{"type": "output_text", "text": ""},
-	})
+	return nil
 }
 
 // Keep arguments private until the entire parallel batch has a trustworthy terminal.
@@ -2043,6 +2082,16 @@ func (w *responsesWriter) closeReasoning() error {
 }
 
 func (w *responsesWriter) closeMessage() error {
+	if w.probeAnswer && !w.x.messageOpen && w.x.refusal.Len() == 0 {
+		if err := w.ensureMessageText(); err != nil {
+			return err
+		}
+	}
+	if w.x.refusal.Len() > 0 {
+		if err := w.ensureMessage(); err != nil {
+			return err
+		}
+	}
 	if !w.x.messageOpen {
 		return nil
 	}
@@ -2064,19 +2113,34 @@ func (w *responsesWriter) closeMessage() error {
 		}
 		w.x.textOpen = false
 	}
+	parts := responseParts(w.x.messageText.String(), w.x.refusal.String())
+	if w.x.refusal.Len() > 0 {
+		idx := len(parts) - 1
+		for _, e := range []struct {
+			event, key string
+			value      any
+		}{
+			{"response.content_part.added", "part", map[string]any{"type": "refusal", "refusal": ""}},
+			{"response.refusal.delta", "delta", w.x.refusal.String()},
+			{"response.refusal.done", "refusal", w.x.refusal.String()},
+			{"response.content_part.done", "part", parts[idx]},
+		} {
+			if err := w.emit(e.event, map[string]any{"item_id": w.x.msgID, "output_index": w.x.messageIdx, "content_index": idx, e.key: e.value}); err != nil {
+				return err
+			}
+		}
+	}
 	phase := "final_answer"
 	if w.x.hasTools || len(w.x.toolOrder) > 0 || len(w.x.tools) > 0 {
 		phase = "commentary"
 	}
 	item := map[string]any{
-		"id":     w.x.msgID,
-		"type":   "message",
-		"status": w.itemStatus(),
-		"phase":  phase,
-		"role":   "assistant",
-		"content": []any{
-			map[string]any{"type": "output_text", "text": w.x.messageText.String()},
-		},
+		"id":      w.x.msgID,
+		"type":    "message",
+		"status":  w.itemStatus(),
+		"phase":   phase,
+		"role":    "assistant",
+		"content": parts,
 	}
 	if err := w.emit("response.output_item.done", map[string]any{
 		"output_index": w.x.messageIdx,
@@ -2201,13 +2265,13 @@ func (w *responsesWriter) emitCompleted() error {
 // 托管工具（preItems 里的 image_generation_call）在对话开始前就交付、也已经扣费，模型随后
 // 只想不说是正常收尾；判成 failed 会让客户端重试、把已扣费的图再出一遍。
 func (w *responsesWriter) reasoningOnlyNoOutput() bool {
-	if w.allowReasoningOnly {
+	if w.allowReasoningOnly || w.probeAnswer {
 		return false
 	}
 	if w.x.status == "incomplete" {
 		return false
 	}
-	if strings.TrimSpace(w.x.messageText.String()) != "" {
+	if strings.TrimSpace(w.x.messageText.String()) != "" || w.x.refusal.Len() > 0 {
 		return false
 	}
 	if len(w.x.toolOrder) > 0 {
@@ -2397,7 +2461,7 @@ func jsonSize(v any) int {
 // expandPreviousResponse 里展开。
 func parseResponsesState(body []byte) (*responsesState, error) {
 	var obj map[string]any
-	if err := decodeResponsesRequest(body, &obj); err != nil {
+	if err := decodeRequestObject(body, &obj); err != nil {
 		return nil, err
 	}
 	st := &responsesState{id: newResponsesID(), model: asString(obj["model"])}
@@ -2506,7 +2570,7 @@ func (h *Handler) expandPreviousResponse(st *responsesState, body []byte) ([]byt
 		return nil, errResponsesReplayTooLarge
 	}
 	var obj map[string]any
-	if err := decodeResponsesRequest(body, &obj); err != nil {
+	if err := decodeRequestObject(body, &obj); err != nil {
 		return nil, err
 	}
 	obj["input"] = append(append([]any{}, hist...), st.input...)

@@ -1412,8 +1412,30 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	h.serveChat(w, r, nil)
 }
 
+func hostedError(err error) (int, string, string) {
+	var ue *upstream.Error
+	var fe *upstream.StreamFrameError
+	var kind upstream.ErrKind
+	switch {
+	case errors.Is(err, upstream.ErrChatTooLarge):
+		return http.StatusRequestEntityTooLarge, "payload_too_large", upstream.ErrChatTooLarge.Error()
+	case errors.Is(err, errHostedImageUnavailable):
+		return http.StatusBadRequest, "model_unavailable", errHostedImageUnavailable.Error()
+	case errors.Is(err, upstream.ErrLossyConversion):
+		return http.StatusBadRequest, "invalid_request", upstream.ErrLossyConversion.Error()
+	case errors.As(err, &ue):
+		kind = ue.Kind
+	case errors.As(err, &fe):
+		kind = fe.Kind()
+	}
+	if code, ok := requestErrorCodes[kind]; ok {
+		return http.StatusBadRequest, code, "hosted probe rejected: " + code
+	}
+	return http.StatusBadGateway, "hosted_tool_error", "hosted tool probe failed or returned an invalid call"
+}
+
 // Protocol adapters defer hosted side effects until the same admission checks as Chat.
-func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func([]byte, string) []byte) {
+func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment hostedAugment) {
 	if !h.admitBudget(w) {
 		return
 	}
@@ -1448,8 +1470,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		Model      string `json:"model"`
 		ToolChoice any    `json:"tool_choice"`
 		Parallel   *bool  `json:"parallel_tool_calls"`
+		N          *int   `json:"n"`
 	}
-	_ = json.Unmarshal(body, &peek)
+	if json.Unmarshal(body, &peek) != nil || (peek.N != nil && *peek.N != 1) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid chat parameters; only a single choice is supported")
+		return
+	}
 	if strings.TrimSpace(peek.Model) == "" {
 		// OpenAI-compatible clients sometimes omit model when only one model is
 		// configured. Fall back to the upstream "auto" router instead of sending
@@ -1457,7 +1483,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		// model_unavailable. Requests that name a model are untouched.
 		peek.Model = "auto"
 		var obj map[string]any
-		if json.Unmarshal(body, &obj) == nil {
+		if decodeRequestObject(body, &obj) == nil {
 			obj["model"] = "auto"
 			if nb, merr := json.Marshal(obj); merr == nil {
 				body = nb
@@ -1506,7 +1532,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 	if bareFromClient && bareModel != "auto" {
 		if target, ok := h.routeModelTarget(bareModel); ok && target != "" {
 			var obj map[string]any
-			if json.Unmarshal(body, &obj) == nil {
+			if decodeRequestObject(body, &obj) == nil {
 				if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
 					obj["model"] = target
 					if nb, merr := json.Marshal(obj); merr == nil {
@@ -1523,7 +1549,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 	if !routed {
 		if aliasTarget, aliased := h.modelAlias(realm, bareModel); aliased && aliasTarget != "" {
 			var obj map[string]any
-			if json.Unmarshal(body, &obj) == nil {
+			if decodeRequestObject(body, &obj) == nil {
 				if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
 					obj["model"] = aliasTarget
 					if nb, merr := json.Marshal(obj); merr == nil {
@@ -1650,7 +1676,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		// （解析 → 改顶层 model → 重序列化），保持单一路径、避免两套改写逻辑漂移。
 		// 解析失败时不动 body —— 那说明请求体本就不是合法 JSON，后续会按原样失败。
 		var obj map[string]any
-		if json.Unmarshal(body, &obj) == nil {
+		if decodeRequestObject(body, &obj) == nil {
 			obj["model"] = to
 			if nb, merr := json.Marshal(obj); merr == nil {
 				body = nb
@@ -1789,20 +1815,20 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		}
 	}
 
+	reqHasImage := imagePartIfPresent(body)
+	needsTools := augment != nil || (len(declaredTools) > 0 && !toolsForbidden(peek.ToolChoice))
+	if (needsTools || reqHasImage) && h.cfg.Upstream != nil {
+		mi, _ := h.cfg.Upstream.ModelCapabilities(realm, curModel)
+		if needsTools && mi.SupportsToolCallSet && !mi.SupportsToolCall || reqHasImage && mi.SupportsImagesSet && !mi.SupportsImages {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "selected model does not support the requested tools or image input")
+			st.status, st.outcome = http.StatusBadRequest, reqlog.OutcomeHTTPError
+			return
+		}
+	}
 	if augment != nil {
 		if err := h.cfg.Upstream.CheckHostedInput(body, realm, curModel, chatBehavior(r.Context()).Policy); err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			st.status, st.outcome = http.StatusBadRequest, reqlog.OutcomeHTTPError
-			return
-		}
-		body = augment(body, realm)
-		if r.Context().Err() != nil {
-			st.status, st.outcome = 499, reqlog.OutcomeInterrupted
-			return
-		}
-		if int64(len(body)) > h.maxPayload() || h.cfg.Shape.overBudget(body) {
-			writeOpenAIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "augmented request exceeds the byte or image limit")
-			st.status, st.outcome = http.StatusRequestEntityTooLarge, reqlog.OutcomeHTTPError
 			return
 		}
 	}
@@ -1928,10 +1954,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 	// 入键（防不同会话同轮文本互撞）。
 	// 必须在下方 prompt.Rewrite 之前取——改写会动 messages 内容，之后取会让键漂移。
 	turnKey := session.TurnKey(body)
-
-	// gateway_hint 判定所需的请求形态（image_url part）：在改写前取（与 turnKey
-	// 同理）。11133「模型不支持图片」指向的前提。
-	reqHasImage := imagePartIfPresent(body)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string
@@ -2085,15 +2107,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			}
 		}
 	}
-	if behavior.Policy.Allows(livecfg.Prompt) && h.cfg.PromptText != "" {
-		switch h.cfg.PromptMode {
-		case "custom":
-			body = prompt.Rewrite(body, h.cfg.PromptText)
-		case "append":
-			body = prompt.Append(body, h.cfg.PromptText)
-		}
-	}
-
 	// outbound model 名由 upstream.prepareBody 在同一次 JSON 解析里剥成裸名
 	// （realm 前缀是网关侧路由协议，上游不认前缀）。这里不再提前做整段
 	// parse+marshal，body 保留客户端原始模型名供日志/续写帧使用。
@@ -2156,6 +2169,99 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 	// 否则留空（injectConversationHeaders 回落轮级值，头不丢）。
 	if sessKey != "" {
 		chatMeta.RootRequestID = session.RequestIDForKey("root:" + sessKey)
+	}
+
+	// Bind the session to the account that actually answered, including a terminal probe.
+	noteSuccess := func(uid string) {
+		h.cfg.Pool.NoteSuccess(uid)
+		w.Header().Set("X-Wb-Account", uid)
+		// Success clears 11102 for this model, not an independent 6004 cooldown.
+		h.cfg.Pool.BlockModelClear(uid, curModel)
+		if stickAllowed && bindKey != "" && h.cfg.Session != nil {
+			h.cfg.Session.BindForModel(bindKey, uid, stickyModelFor(curModel))
+		}
+	}
+
+	// Both probe answers and ordinary aggregates use the same adapter and usage path.
+	deliver := func(resp, billUsage map[string]any, started time.Time, rejected bool) {
+		st.toolsDeclared = len(declaredTools)
+		st.toolCalls = toolCallCount(resp)
+		ud := usageDeltaFromResponse(resp)
+		credit, total, hasCredit := usageCreditTotal(resp)
+		if billUsage != nil {
+			ud, credit, total, hasCredit = billedDelta(billUsage)
+		}
+		recordAttempt(st.uid, ud, credit, hasCredit, started, 0)
+		served := attemptModel(curModel, bareModel, peek.Model)
+		if hasCredit {
+			st.credit, st.hasCredit = credit, true
+			h.cfg.Pool.NoteModelCost(st.uid, served, credit, total)
+		}
+		if modelEcho != "" {
+			resp["model"] = modelEcho
+		}
+		if peek.Stream {
+			if serr := upstream.SynthesizeStream(w, resp, upstream.WithModelEcho(modelEcho)); serr != nil {
+				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 合成 SSE 写出失败: %v",
+					logfmt.Label(st.uid, st.nick), bareModel, serr)
+				st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+				return
+			}
+		} else {
+			writeJSON(w, http.StatusOK, resp)
+		}
+		st.status, st.outcome = http.StatusOK, reqlog.OutcomeSuccess
+		if rejected {
+			st.outcome = reqlog.OutcomeInterrupted
+		}
+		st.finishReason = responseFinishReason(resp)
+		if abnormalFinishReason(st.finishReason) {
+			if r.Context().Err() != nil {
+				st.outcome = reqlog.OutcomeInterrupted
+			} else {
+				st.outcome = reqlog.OutcomeStreamError
+			}
+		}
+		st.toks = completionTokens(resp)
+		if ud.HasCacheTokens {
+			st.cacheHit, st.cacheMiss, st.hasCache = int(ud.CacheHitTokens), int(ud.CacheMissTokens), true
+		}
+		if st.hasCache {
+			cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss),
+				st.uid, logfmt.Label(st.uid, st.nick), bindKey, h.sessionTTL())
+		}
+	}
+
+	// Freeze session identity first, then apply the same authorized instructions once.
+	if behavior.Policy.Allows(livecfg.Prompt) && h.cfg.PromptText != "" {
+		switch h.cfg.PromptMode {
+		case "custom":
+			body = prompt.Rewrite(body, h.cfg.PromptText)
+		case "append":
+			body = prompt.Append(body, h.cfg.PromptText)
+		}
+	}
+	if augment != nil {
+		chatMeta.MaxPreparedBytes = h.hostedByteLimit()
+		ctx := context.WithValue(r.Context(), hostedMetaKey{}, hostedMeta{chat: chatMeta, stickyUID: stickyUID})
+		result, err := augment(ctx, body, realm)
+		if r.Context().Err() != nil {
+			st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+			return
+		}
+		if err != nil {
+			status, code, msg := hostedError(err)
+			writeOpenAIError(w, status, code, msg)
+			st.status, st.outcome = status, reqlog.OutcomeHTTPError
+			return
+		}
+		if answer := result.answer; answer != nil {
+			st.uid, st.nick, st.realm = answer.uid, answer.nick, realm
+			noteSuccess(answer.uid)
+			deliver(answer.resp, nil, answer.started, false)
+			return
+		}
+		body = result.body
 	}
 
 	accountTries := 0
@@ -2441,11 +2547,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		// 按模型的首字节策略（upstream.model_header_timeout_seconds）需要当前模型名。
 		chatMeta.Model = curModel
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
-		if errors.Is(terr, upstream.ErrLossyConversion) {
+		if errors.Is(terr, upstream.ErrLossyConversion) || errors.Is(terr, upstream.ErrChatTooLarge) {
 			// Local validation made no transport attempt. Keep the session and account healthy.
 			failKeepBinding(acct.UID)
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", upstream.ErrLossyConversion.Error())
-			st.status, st.outcome = http.StatusBadRequest, reqlog.OutcomeHTTPError
+			status, code, msg := hostedError(terr)
+			writeOpenAIError(w, status, code, msg)
+			st.status, st.outcome = status, reqlog.OutcomeHTTPError
 			return
 		}
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
@@ -2873,20 +2980,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			}
 			continue
 		}
-		h.cfg.Pool.NoteSuccess(acct.UID)
-		// 成功才带头。uid 是十六进制，昵称可能非 ASCII，不入头。
-		w.Header().Set("X-Wb-Account", acct.UID)
-		// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
-		// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
-		h.cfg.Pool.BlockModelClear(acct.UID, curModel)
-		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
-		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-		// 到期硬路由绕过粘性解析期间也照常记录（不影响硬路由选号；窗口桶烧完后粘性可
-		// 直接接回最近成功的暖号，且面板「粘性会话」计数反映真实绑定）。
-		if stickAllowed && bindKey != "" && h.cfg.Session != nil {
-			// 按模型绑定：entry 记录本会话最近成功的模型，过期判定用该模型的粘性 TTL。
-			h.cfg.Session.BindForModel(bindKey, acct.UID, stickyModelFor(curModel))
-		}
+		noteSuccess(acct.UID)
 		var budgetFloor int64
 		repair := upstream.NewMarkupRepair(markupTools, false)
 		repair.SingleCall = peek.Parallel != nil && !*peek.Parallel
@@ -3352,63 +3446,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 				bareModel, m, len(declaredTools))
 		}
-		// issue #44 观测（非流式）：与流式同口径记下声明数与实际调用数。
-		st.toolsDeclared = len(declaredTools)
-		st.toolCalls = toolCallCount(resp)
-		ud := usageDeltaFromResponse(resp)
-		credit, total, hasCredit := usageCreditTotal(resp)
-		if billUsage != nil {
-			ud, credit, total, hasCredit = billedDelta(billUsage)
-		}
-		recordAttempt(acct.UID, ud, credit, hasCredit, attemptStarted, 0)
-		// 模型名回显（issue #30，与流式 WithModelEcho 同语义）：聚合体的 model
-		// 覆写回客户端原发名，严格校验客户端不当场报错。
-		if modelEcho != "" {
-			resp["model"] = modelEcho
-		}
-		if peek.Stream {
-			if serr := upstream.SynthesizeStream(w, resp, upstream.WithModelEcho(modelEcho)); serr != nil {
-				// 写失败基本是客户端已断开（CDN 回源超时/用户停止）；与流式路径同口径记 499。
-				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 合成 SSE 写出失败: %v",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, serr)
-				st.status = 499
-				st.outcome = reqlog.OutcomeInterrupted
-				return
-			}
-		} else {
-			writeJSON(w, http.StatusOK, resp)
-		}
-		st.status = http.StatusOK
-		st.outcome = reqlog.OutcomeSuccess
-		// 非流式（含伪流式聚合）同样要认异常终态：上游在聚合体里用 abort/error 收尾，
-		// 此前这里无条件记 success（面板查不到失败请求，issue #432）。
-		if validation.Rejected {
-			st.outcome = reqlog.OutcomeInterrupted
-		}
-		st.finishReason = responseFinishReason(resp)
-		if abnormalFinishReason(st.finishReason) {
-			if r.Context().Err() != nil {
-				st.outcome = reqlog.OutcomeInterrupted
-			} else {
-				st.outcome = reqlog.OutcomeStreamError
-			}
-		}
-		st.toks = completionTokens(resp)
-		if ud.HasCacheTokens {
-			st.cacheHit, st.cacheMiss, st.hasCache = int(ud.CacheHitTokens), int(ud.CacheMissTokens), true
-		}
-		// WARN 信号（issue #92 同步）：与流式路径同口径（st.promptTokens 已由
-		// recordAttempt 按本次观测填入）。
-		served := attemptModel(curModel, bareModel, peek.Model)
-		if st.hasCache {
-			cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss),
-				acct.UID, logfmt.Label(acct.UID, acct.Nickname), bindKey, h.sessionTTL())
-		}
-		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
-		if hasCredit {
-			st.credit, st.hasCredit = credit, true
-			h.cfg.Pool.NoteModelCost(acct.UID, served, credit, total)
-		}
+		deliver(resp, billUsage, attemptStarted, validation.Rejected)
 		return
 	}
 	// 末端错误透传（error-passthrough）：上游返回的错误原样透传，不再规范化成固定文案。
@@ -4423,10 +4461,9 @@ func toolNamesIfPresent(body []byte) map[string]bool {
 }
 
 // imagePartIfPresent 是 hasImagePart 的前置闸门：hasImagePart 只认 content
-// part 的 type == "image_url"，它必然以 "image_url" 子串出现；没有该子串时
-// 跳过整段解析。
+// part 的 type == "image_url"，有 Unicode 转义的请求也需要解析。
 func imagePartIfPresent(body []byte) bool {
-	return bytes.Contains(body, []byte(`"image_url"`)) && hasImagePart(body)
+	return (bytes.Contains(body, []byte(`"image_url"`)) || bytes.Contains(body, []byte(`\u`))) && hasImagePart(body)
 }
 
 // hasImagePart 报告聊天请求体是否携带多模态 image_url part（OpenAI 兼容形态

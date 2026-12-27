@@ -265,6 +265,48 @@ func TestAttemptFrameError(t *testing.T) {
 	}
 }
 
+type attemptReadCounter struct {
+	io.ReadCloser
+	reads int
+}
+
+func (r *attemptReadCounter) Read(p []byte) (int, error) {
+	r.reads++
+	return r.ReadCloser.Read(p)
+}
+
+func TestAttemptDoneStopsReads(t *testing.T) {
+	const frame = "data: [DONE]\n\n"
+	src := &attemptReadCounter{ReadCloser: io.NopCloser(strings.NewReader(frame))}
+	body := &attemptBody{ReadCloser: src, observe: func(ChatTiming) {}}
+	rc := monitorBody(body, time.Minute, func() {})
+	data, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || string(data) != frame || src.reads != 1 {
+		t.Fatalf("data=%q err=%v underlying reads=%d", data, err, src.reads)
+	}
+}
+
+func TestAttemptMixedUsage(t *testing.T) {
+	for _, tc := range []struct {
+		usage          string
+		tokens, credit bool
+	}{
+		{`"total_tokens":7,"credit":"unknown"`, true, false},
+		{`"total_tokens":"unknown","credit":0.25`, false, true},
+		{`"prompt_tokens":3,"completion_tokens":4,"credit":{}`, true, false},
+		{`"prompt_tokens":false,"completion_tokens":4,"credit":0.25`, false, true},
+	} {
+		var b attemptBody
+		b.consume([]byte(`data: {"choices":[{"finish_reason":"stop"}],"usage":{` + tc.usage + "}}\n"))
+		v := b.timing
+		if v.Finish != "stop" || (v.TotalTokens != nil) != tc.tokens || (tc.tokens && *v.TotalTokens != 7) ||
+			(v.Credit != nil) != tc.credit || (tc.credit && *v.Credit != 0.25) {
+			t.Errorf("%s: %+v", tc.usage, v)
+		}
+	}
+}
+
 func TestAttemptTail(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		s := "data: " + strings.Repeat("x", maxAttemptLine+1) + "\ndata: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\ndata: {\"usage\":{\"credit\":0.25}}"

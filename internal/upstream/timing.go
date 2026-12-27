@@ -112,6 +112,12 @@ type attemptBody struct {
 }
 
 func (b *attemptBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	done := b.done
+	b.mu.Unlock()
+	if done {
+		return 0, io.EOF
+	}
 	n, err := b.ReadCloser.Read(p)
 	b.mu.Lock()
 	if b.observe != nil {
@@ -167,6 +173,15 @@ func (b *attemptBody) consume(p []byte) {
 	}
 }
 
+// Decode each counter separately: an invalid value is unknown, not zero.
+func attemptNumber[T int64 | float64](raw json.RawMessage) *T {
+	var value *T
+	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
+		return nil
+	}
+	return value
+}
+
 func (b *attemptBody) endLine() {
 	line := bytes.TrimSpace(b.line)
 	b.line = b.line[:0]
@@ -198,10 +213,10 @@ func (b *attemptBody) endLine() {
 				Finish string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage struct {
-				Total      *int64   `json:"total_tokens"`
-				Prompt     *int64   `json:"prompt_tokens"`
-				Completion *int64   `json:"completion_tokens"`
-				Credit     *float64 `json:"credit"`
+				Total      json.RawMessage `json:"total_tokens"`
+				Prompt     json.RawMessage `json:"prompt_tokens"`
+				Completion json.RawMessage `json:"completion_tokens"`
+				Credit     json.RawMessage `json:"credit"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal([]byte(part), &frame) != nil {
@@ -211,14 +226,17 @@ func (b *attemptBody) endLine() {
 			b.timing.Finish = frame.Choices[0].Finish
 		}
 		u := frame.Usage
-		if u.Total != nil && *u.Total >= 0 {
-			b.timing.TotalTokens = u.Total
-		} else if u.Total == nil && u.Prompt != nil && u.Completion != nil && *u.Prompt >= 0 && *u.Completion >= 0 && *u.Prompt <= math.MaxInt64-*u.Completion {
-			total := *u.Prompt + *u.Completion
-			b.timing.TotalTokens = &total
+		if total := attemptNumber[int64](u.Total); total != nil && *total >= 0 {
+			b.timing.TotalTokens = total
+		} else if total == nil {
+			prompt, completion := attemptNumber[int64](u.Prompt), attemptNumber[int64](u.Completion)
+			if prompt != nil && completion != nil && *prompt >= 0 && *completion >= 0 && *prompt <= math.MaxInt64-*completion {
+				sum := *prompt + *completion
+				b.timing.TotalTokens = &sum
+			}
 		}
-		if u.Credit != nil {
-			b.timing.Credit = u.Credit
+		if credit := attemptNumber[float64](u.Credit); credit != nil {
+			b.timing.Credit = credit
 		}
 	}
 }

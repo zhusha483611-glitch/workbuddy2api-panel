@@ -13,6 +13,61 @@ package upstream
 
 import "strings"
 
+// validChatHistory checks the original order without repairing, removing or inventing turns.
+func validChatHistory(messages []any) bool {
+	seen := make(map[string]bool) // true while this call still needs its result
+	pending := 0
+	for _, raw := range messages {
+		msg, _ := raw.(map[string]any)
+		role, _ := msg["role"].(string)
+		if role == "" || (pending > 0 && role != "tool") {
+			return false
+		}
+		parts, _ := msg["content"].([]any)
+		for _, rawPart := range parts {
+			part, _ := rawPart.(map[string]any)
+			switch strings.TrimSpace(partType(part)) {
+			case "text":
+				if isEmptyText(part) {
+					return false
+				}
+			case "reasoning", "reasoning_text":
+				return false // unsupported content types cannot be silently stripped
+			}
+		}
+		if role == "tool" {
+			id, _ := msg["tool_call_id"].(string)
+			if !seen[id] || msg["content"] == nil {
+				return false
+			}
+			seen[id] = false
+			pending--
+		}
+		if msg["tool_calls"] == nil {
+			continue
+		}
+		calls, ok := msg["tool_calls"].([]any)
+		if !ok || role != "assistant" {
+			return false
+		}
+		for _, rawCall := range calls {
+			call, _ := rawCall.(map[string]any)
+			id, _ := call["id"].(string)
+			if _, duplicate := seen[id]; duplicate || strings.TrimSpace(id) == "" || toolCallNameMissing(call) {
+				return false
+			}
+			fn, _ := call["function"].(map[string]any)
+			args, ok := fn["arguments"].(string)
+			if !ok || isTruncatedArguments(args) {
+				return false
+			}
+			seen[id] = true
+			pending++
+		}
+	}
+	return pending == 0
+}
+
 // repackToolResultBlocks 把插在 assistant.tool_calls 与其 tool 结果之间的非 tool 消息
 // 挪到整组之后，保证同一批 tool_call 的结果在 wire 上连续。
 //

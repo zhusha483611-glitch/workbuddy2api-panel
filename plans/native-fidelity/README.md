@@ -70,12 +70,12 @@
 | A3 | DONE | - | client | U/client、global_models、model_catalog、effort_catalog：沿用 ModelInfo，区分已知与缺失，按域/模型/版本取能力 | 两域同名不串；工具、图片、推理、上下文和输出上限含缺失样本；无依据的能力不得标支持。U | d7167d0;U 两次通过;复核通过 |
 | A4 | DONE | - | event | `internal/reqlog`：扩展 Event，定义逐请求计数、终态、变换原因、耗时及用量口径 | 新旧 JSONL 均可读，未知与零可区分，旧 attempts 不变，默认无敏感内容。O | 94bd2fe;O 两次通过;复核通过 |
 | G1 | DONE | A1,A2,A3,A4 | main | 主代理：冻结接口并接线 C/main、S/handler、U/headers、client、payload；固定请求策略、观测传递点和有损转换错误；共享旧测试改用显式增强夹具 | 入口早于托管探测，RequestLog 关/开、热改中请求、裸 NewHandler、辅助调用均有测试；接口可编译，未上线。C S U O | 9420de1;C S U O 两次通过;主审通过 |
-| B1 | TODO | G1 | reader | S/continue、browser_complete、narration、toolonly、starved：隔离基础帧处理和增强判定 | Native 不进换段决策，也不提前吞浏览器标记；粘帧、注释、心跳、取消、Close、usage 仍正确。S | - |
-| B2 | TODO | G1 | sse | U/sse、sse_frame_split、truncation、thinktag：审查流式、聚合、合成流的终态生成 | 分清 length、无终态 EOF、显式错误、仅 DONE；不把故障当正常完成，不交付半截可执行调用。U | - |
-| B3 | TODO | G1 | handler | S/handler、rescue、`internal/prompt`：隔离系统提示词改写、角色变化、失败策略学习与回放 | Native 不补/覆盖指令；旧缓存不影响新请求；拒绝如实返回，不通过改写指令重新提交。S | - |
-| B4 | TODO | G1 | payload | U/client、payload、sanitize：检查第二次 global 兜底、角色归一和消息/工具文本处理 | 两域 system 缺失、多条、developer、普通身份文本均不静默改变语义；脱敏和边界校验有效。U | - |
-| B5 | TODO | B1,B2,B3 | handler | S/handler：接通真流、伪流、同步三条分支；关闭未授权的空答换号、关思考重发和浏览器重发 | 三路径正常 stop/length/仅推理不二次生成，保留客户端取消、首帧错误、账单和租约释放。S | - |
-| G2 | TODO | B4,B5 | main | 主代理：补齐 A1 的 Native 与显式增强对照，复核原有续写、计费和提示词测试 | 16 场景连续跑 3 次，核对真实出站消息与调用数；不能删反例或靠全局测试默认开启增强。S U | - |
+| B1 | DONE | G1 | reader | S/continue、browser_complete、narration、toolonly、starved：隔离基础帧处理和增强判定 | Native 不进换段决策，也不提前吞浏览器标记；粘帧、注释、心跳、取消、Close、usage 仍正确。S | b558434;S 修复后两次通过;复核通过 |
+| B2 | DONE | G1 | sse | U/sse、sse_frame_split、truncation、thinktag：审查流式、聚合、合成流的终态生成 | 分清 length、无终态 EOF、显式错误、仅 DONE；不把故障当正常完成，不交付半截可执行调用。U | fb55b00+245ed3c;U 返工后两次通过;复核通过 |
+| B3 | DONE | G1 | handler | S/handler、rescue、`internal/prompt`：隔离系统提示词改写、角色变化、失败策略学习与回放 | Native 不补/覆盖指令；旧缓存不影响新请求；拒绝如实返回，不通过改写指令重新提交。S | a861afd;S 两次通过;复核通过 |
+| B4 | DONE | G1 | payload | U/client、payload、sanitize、主代理 B4 接线 S/handler（仅去除入站 BOM）：检查第二次 global 兜底、角色归一和消息/工具文本处理 | 两域 system 缺失、多条、developer、普通身份文本均不静默改变语义；脱敏和边界校验有效。U | a412edb;U 两次及 server 通过;复核通过 |
+| B5 | DONE | B1,B2,B3 | handler | S/handler：接通真流、伪流、同步三条分支；关闭未授权的空答换号、关思考重发和浏览器重发 | 三路径正常 stop/length/仅推理不二次生成，保留客户端取消、首帧错误、账单和租约释放。S | a45f79f;S 两次通过;复核通过;a45f79f |
+| G2 | DONE | B4,B5 | main | 主代理：补齐 A1 的 Native 与显式增强对照，复核原有续写、计费和提示词测试 | 16 场景连续跑 3 次，核对真实出站消息与调用数；不能删反例或靠全局测试默认开启增强。S U | ec98243;矩阵×3、S U 两次通过;主审通过 |
 | C1 | TODO | G2 | payload | U/payload、thinking、effort_policy、output_budget、payload_extras：按模式隔离思考注入、档位降级和预算抬升 | 缺省、显式 off、档位、预算别名、采样、stop、summary、超限分别测；不支持时不静默改值。U | - |
 | C2 | TODO | G2 | pairing | U/tool_pairing、reasoning_mirror、empty_text_part：识别无损修复与有损历史 | 合法多轮/并行结果不丢不乱；孤儿、重复 ID、缺失字段不可恢复时明确报错，不伪造推理。U | - |
 | C3 | TODO | G2 | handler | S/handler、shape、U/aftertools：禁止静默丢图、插空 assistant 及历史修复记忆跨模式生效 | 超体积给 413；重复图、工具后 user、旧记忆、11153 失败不改写历史重试。S U | - |
@@ -172,3 +172,9 @@ go build ./...
 - A3 / 5c63551 → d7167d0 / `TestModelCapabilitiesExact`、U 通过。审查两域刷新、显式 false 不被补全覆盖，未声明并行、结构化能力仍为未知。
 - A4 / d7167d0 → 94bd2fe / `TestFidelityEvent`、归档过滤及 O 通过。新旧 JSON、缺失与 0 对照；本项只定义结构，E 阶段采集。
 - G1 / 0d7d2d0 → 9420de1 / C S U O 合入前后 9 包全通过；`TestBehaviorAtIngress`、Fidelity、续写账单和预告救援定向 ×3。二审从 ServeHTTP 到主请求、hostedProbe、ChatMeta 和出站构造，确认四入口与日志解耦、零授权和并发快照边界。D3 维护 `hostedProbe` 返回的真实调用消息与 `toolResultMsg(callID,text)`，D4 复用；E3 的每次传输计时经请求级 Observe 交给 E4 聚合为 A4 的 Fidelity。这里尚未启用各行为门禁，不能部署。
+- B1 / c391eae → b558434 / S 初跑 TestContinuationBodyCarriesFloor、TestPseudoStreamOffKeepsCutAsErrorFrame 失败，改为显式授权原增强场景；原断言保留。两例 + TestContinueReaderRequiresGrant ×3、S 合入前后通过。复核浏览器预过滤、五个换段分支、usage 和 Close。
+- B2 / b558434 → fb55b00 + 245ed3c / 复核发现 Aggregate 在 length/filter 下仍交付合法 JSON 前缀，`-run TestFidelityToolTerminal` 红测两例，退回补丁。修复后 Fidelity ×3、U 合入前后通过；复核伪流式两种 tool_calls 切片和断流终态，WithToolValidation 在 B5 接入。
+- B3 / 245ed3c → a861afd / TestPromptRequiresGrant 先复现无授权补 system，修复后 PromptRequiresGrant、Rescue、ContentBlocked、CustomMode ×3，S 两次通过。审核 HTTP、首帧与同步拒绝出口；旧缓存及变换仅留测试夹具，真实拒绝在两模式均不改写重试。
+- B4 / a861afd → a412edb / TestFidelityChatRoles 先复现两域改写；出站保留角色、身份句及工具描述，主动脱敏仍生效，保护开启时隐私元数据拒绝发送。server 初跑 TestChatValidJSONStillForwarded 失败，主代理接线只去入站 BOM，未改断言。反例 ×3、U + server 及集成后 U 通过。无 system / developer 能否被真实上游接受未验证，不代改。
+- B5 / a412edb → a45f79f / TestFidelityResponsePaths 先复现 5 项伪流/同步错误，空流、伪流首帧拒绝也会二次生成。改为共享聚合错误出口，断流原换号测试改验同场景 502 且无第二跳；显式预算下限、保活、账单和租约复核，定向 ×3、S 合入前后通过。
+- G2 / a45f79f → ec98243 / 恢复时工作树干净，主代理串行。先复现 enhanced/none、none_object 均生成两次。对照 Native 与显式增强 16 项及对象禁令 ×3，逐跳消息、工具参数、正文、终态、回放通过；续写/账单/提示词定向 ×3、S U 合入前后通过。独立二审三条返回路径均用请求副本，不改共享策略。托管入口及正文解析仍待 D 阶段。

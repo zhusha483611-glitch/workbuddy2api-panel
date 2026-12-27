@@ -579,7 +579,7 @@ func TestResponsesStreamDropsNamelessTool(t *testing.T) {
 		t.Fatalf("无名调用泄漏: %s", body)
 	}
 	types := sseTypes(body)
-	if types[len(types)-1] != "response.completed" {
+	if types[len(types)-1] != "response.incomplete" {
 		t.Fatalf("types=%v", types)
 	}
 }
@@ -589,7 +589,7 @@ func TestResponsesStreamDropsNamelessTool(t *testing.T) {
 // 与 namespace —— 两者都是 Codex 派发工具的必要字段（PR #109 的两条协议细节）。
 func TestResponsesCustomToolAndNamespace(t *testing.T) {
 	src := []byte(`{"model":"m","stream":true,"input":"patch it","tools":[` +
-		`{"type":"custom","name":"apply_patch","description":"Apply a patch","format":{"type":"grammar","definition":"start: patch"}},` +
+		`{"type":"custom","name":"apply_patch","description":"Apply a patch","format":{"type":"text"}},` +
 		`{"type":"namespace","name":"codex_app","tools":[{"name":"list_threads","description":"list","parameters":{"type":"object"}}]}` +
 		`]}`)
 	chat, meta, _, err := responsesToChat(src)
@@ -976,8 +976,8 @@ func TestResponsesToolContractDetails(t *testing.T) {
 	if histName != "read_file_2" {
 		t.Fatalf("历史 function_call 名=%q want read_file_2（出站名）", histName)
 	}
-	if tc := asString(body["tool_choice"]); tc != "read_file_2" {
-		t.Fatalf("tool_choice=%q want read_file_2（出站名）", tc)
+	if tc := asString(body["tool_choice"]); tc != "read_file" {
+		t.Fatalf("tool_choice=%q want top-level read_file", tc)
 	}
 
 	// 回程：模型用出站名回名 → 必须还原成客户端原名，并带上 namespace。
@@ -1050,7 +1050,7 @@ func TestResponsesToolContractDetails(t *testing.T) {
 	}
 	// 异常收尾（既无 finish_reason 也无 [DONE]）：载荷可信但收尾不可信 → incomplete。
 	cutItem := onlyItem(driveStream(t, meta2, customFrame(`{"input":"PATCH"}`)))
-	if asString(cutItem["status"]) != "incomplete" || asString(cutItem["input"]) != "PATCH" {
+	if asString(cutItem["status"]) != "incomplete" || asString(cutItem["input"]) != "" {
 		t.Fatalf("异常收尾的 custom 应按不可执行下发：%v", cutItem)
 	}
 
@@ -1080,7 +1080,7 @@ func TestResponsesToolContractDetails(t *testing.T) {
 
 // TestResponsesNamespaceDepthBoundary 嵌套命名空间组的深度上限（namespaceMaxDepth）：
 // 上限内展开成扁平 function 且 namespace 取最内层（回程按它派发执行器）；更深的整棵子树
-// 静默丢弃、不报错。codex 0.162 的 MCP 组都是单层，这一支属防御路径。
+// 必须拒绝，不能静默丢弃。
 func TestResponsesNamespaceDepthBoundary(t *testing.T) {
 	nsNames := []string{"nsA", "nsB", "nsC", "nsD", "nsE"}
 	nest := func(depth int) string {
@@ -1092,12 +1092,18 @@ func TestResponsesNamespaceDepthBoundary(t *testing.T) {
 	}
 	for _, c := range []struct {
 		depth  int
-		wantNS string // 空表示期望整棵子树被丢弃
+		wantNS string // 空表示超限拒绝
 	}{
 		{4, "nsD"}, // 上限内
 		{5, ""},    // 超限
 	} {
 		chat, meta, _, err := responsesToChat([]byte(`{"model":"m","stream":true,"input":"hi","tools":[` + nest(c.depth) + `]}`))
+		if c.wantNS == "" {
+			if err == nil || chat != nil {
+				t.Fatalf("over-depth tool tree accepted: %s", chat)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("depth=%d: %v", c.depth, err)
 		}
@@ -1106,12 +1112,6 @@ func TestResponsesNamespaceDepthBoundary(t *testing.T) {
 			t.Fatalf("depth=%d: %v", c.depth, err)
 		}
 		tools, _ := body["tools"].([]any)
-		if c.wantNS == "" {
-			if len(tools) != 0 {
-				t.Fatalf("depth=%d 超限应静默丢弃，实际出站 %v", c.depth, tools)
-			}
-			continue
-		}
 		if len(tools) != 1 {
 			t.Fatalf("depth=%d 应展开 1 个工具，实际 %v", c.depth, tools)
 		}
@@ -1126,13 +1126,14 @@ func TestResponsesNamespaceDepthBoundary(t *testing.T) {
 
 // TestResponsesFlatNameAndFixupItem 钉住重名改名后两个方向的映射函数：
 //   - flatName：客户端原名 → 出站扁平名（点名 tool_choice / 回填历史 function_call 时用），
-//     ns 命中优先，否则取字典序最小，保证同输入同结果；
+//     按 namespace 精确匹配，不能串名；
 //   - fixupItem：出站扁平名 → 客户端原名 + 补回 namespace（模型还可能按 ns::name /
 //     ns__name 回名，得先剥前缀再把 namespace 认回来）。
 //
 // 这两条都是「改错了不报错、只是客户端下一轮匹配不上」，所以逐分支钉死。
 func TestResponsesFlatNameAndFixupItem(t *testing.T) {
 	meta := &responsesMeta{
+		names: map[[2]string]string{{"read_file", "codex_app"}: "read_file_2", {"read_file", "mcp__x"}: "read_file", {"read_file", ""}: "read_file_10"},
 		nsMap: map[string]string{"read_file_2": "codex_app", "read_file": "mcp__x"},
 		alias: map[string]string{"read_file_2": "read_file", "read_file_10": "read_file"},
 	}
@@ -1140,8 +1141,8 @@ func TestResponsesFlatNameAndFixupItem(t *testing.T) {
 	// ① flatName：原名 → 出站名。
 	for _, c := range []struct{ name, ns, want string }{
 		{"read_file", "codex_app", "read_file_2"}, // ns 命中，胜过字典序
-		{"read_file", "", "read_file_10"},         // 同名两候选、无 ns：字典序最小（"…_10" < "…_2"）
-		{"read_file", "unknown", "read_file_10"},  // ns 不命中 → 同上兜底
+		{"read_file", "", "read_file_10"},         // 顶层
+		{"read_file", "unknown", ""},              // 不允许回退到顶层
 		{"other", "", "other"},                    // 没改名过 → 原样
 	} {
 		if got := meta.flatName(c.name, c.ns); got != c.want {
@@ -1164,8 +1165,8 @@ func TestResponsesFlatNameAndFixupItem(t *testing.T) {
 		{map[string]any{"name": "read_file_2"}, "read_file", "codex_app"},
 		// 模型按 ns::name 回名：nsMap 认得出子名 → 用映射值当 ns。
 		{map[string]any{"name": "codex_app::read_file_2"}, "read_file", "codex_app"},
-		// ns::name 但子名不在 nsMap → 前缀当地前缀，名字原样留给客户端。
-		{map[string]any{"name": "codex_app::brand_new"}, "brand_new", "codex_app"},
+		// 不为未声明的工具猜测 namespace。
+		{map[string]any{"name": "codex_app::brand_new"}, "codex_app::brand_new", ""},
 		// ns__name：逐项精确比对，namespace 自身含 __ 也不切错。
 		{map[string]any{"name": "mcp__x__read_file"}, "read_file", "mcp__x"},
 		// 两边都不认识：名字不动，也不硬塞 namespace。

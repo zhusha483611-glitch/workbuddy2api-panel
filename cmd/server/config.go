@@ -28,6 +28,10 @@ import (
 
 // Config 顶层配置。
 type Config struct {
+	Behavior       livecfg.Behavior `json:"behavior"`
+	Policy         livecfg.Policy   `json:"-"`
+	legacyBehavior bool
+
 	Listen    string `json:"listen"`     // "127.0.0.1:7863"（缺省只绑回环）
 	APIKey    string `json:"api_key"`    // 空 = 不鉴权
 	AuthDir   string `json:"auth_dir"`   // %APPDATA%\workbuddy2api（旧目录自动迁移）
@@ -1110,6 +1114,7 @@ func Default() *Config {
 	// 3D 临时凭证自动签发缺省 true：打开 three_d_enabled 即开箱可用，无须手工收集
 	// ck_t_。显式 false 退回「只用手工凭证表」。
 	c.Features.ThreeDAutoToken = true
+	c.Behavior = livecfg.Behavior{Mode: "native", Allow: []string{}}
 	c.Prompt.Mode = "passthrough" // 缺省 passthrough：透传客户端原始 system（对齐上游；custom 由用户显式选择）
 	// 思考档位策略缺省：网关按模型最高档补缺档请求，但客户端显式档位优先
 	// （client_priority=true），且不覆盖客户端的关闭思考意图（override_scope=level）。
@@ -1208,6 +1213,9 @@ func Load(path string) (*Config, error) {
 	if err := c.normalize(); err != nil {
 		return nil, err
 	}
+	if c.legacyBehavior {
+		log.Print("[config] 旧配置缺少 behavior；原续写、思考覆盖、历史裁剪和托管工具开关不构成授权，请核对 behavior.mode / allow")
+	}
 	return c, nil
 }
 
@@ -1293,11 +1301,19 @@ func mergeMissingKeys(dst, def map[string]any, prefix string) []string {
 	return added
 }
 
-// ParseConfigInto 把 JSON 覆盖到 c 上并 normalize（不做 env、不读文件）。
-// 面板保存配置走这条路径：与 Load 完全同一套解析/校验逻辑，避免两处漂移。
-// UTF-8 BOM 在这里剥（saveConfig 用 os.ReadFile 直读，不过 safefile.Read）。
+// ParseConfigInto 在叠加默认值前单独记录原文件是否含行为授权；面板保存同样校验。
 func ParseConfigInto(raw []byte, c *Config) (*Config, error) {
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	var present struct {
+		Behavior json.RawMessage `json:"behavior"`
+	}
+	if err := json.Unmarshal(raw, &present); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	c.legacyBehavior = present.Behavior == nil
+	if string(present.Behavior) == "null" {
+		return nil, fmt.Errorf("behavior: expected object")
+	}
 	if err := json.Unmarshal(raw, c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
@@ -1432,6 +1448,9 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_SANITIZE_BRAND_SCOPE"); v != "" {
 		c.Features.SanitizeBrandScope = v
 	}
+	if v := os.Getenv("WB2A_BEHAVIOR_MODE"); v != "" {
+		c.Behavior.Mode = v
+	}
 	if v := os.Getenv("WB2A_PROMPT_MODE"); v != "" {
 		c.Prompt.Mode = v
 	}
@@ -1558,6 +1577,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"}, {"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
 		{"WB2A_SANITIZE_FINGERPRINTS", "features.sanitize_blacklist_fingerprints", "bool"},
 		{"WB2A_SANITIZE_BRAND_SCOPE", "features.sanitize_brand_scope", ""},
+		{"WB2A_BEHAVIOR_MODE", "behavior.mode", ""},
 		{"WB2A_PROMPT_MODE", "prompt.mode", ""}, {"WB2A_PROMPT_FILE", "prompt.file", ""},
 		{"WB2A_THINKING_ENABLED", "thinking.enabled", "bool"},
 		{"WB2A_THINKING_DEFAULT_EFFORT", "thinking.default_effort", ""},
@@ -2199,6 +2219,14 @@ func (c *Config) normalize() error {
 	if err := c.validateScheduleHours(); err != nil {
 		return err
 	}
+	if c.Behavior.Mode == "" {
+		c.Behavior.Mode = "native"
+	}
+	policy, err := c.Behavior.Compile()
+	if err != nil {
+		return err
+	}
+	c.Policy = policy
 	return c.normalizePrompt()
 }
 
@@ -2290,6 +2318,9 @@ func (c *Config) normalizePrompt() error {
 		return fmt.Errorf("prompt.mode: %q 不是合法值（passthrough / custom / append）", c.Prompt.Mode)
 	}
 	if c.Prompt.Mode == "custom" || c.Prompt.Mode == "append" {
+		if !c.Policy.Allows(livecfg.Prompt) {
+			return fmt.Errorf("prompt.mode 与 behavior 冲突：请确认迁移，显式配置 enhanced + allow: [\"prompt\"]，或改用 passthrough")
+		}
 		text, err := prompt.Load(c.Prompt.Mode, c.Prompt.File)
 		if err != nil {
 			return err

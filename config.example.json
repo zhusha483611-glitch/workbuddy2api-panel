@@ -159,6 +159,10 @@
     "override_scope": "level",
     "model_defaults": {}
   },
+  "behavior": {
+    "mode": "native",
+    "allow": []
+  },
   "prompt": {
     "mode": "passthrough",
     "file": "",

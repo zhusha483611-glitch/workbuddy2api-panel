@@ -861,7 +861,7 @@ func TestPromptInvalidMode(t *testing.T) {
 func TestPromptFileMissing(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
-	os.WriteFile(fp, []byte(`{"prompt":{"mode":"custom","file":"/nonexistent/p.md"}}`), 0o600)
+	os.WriteFile(fp, []byte(`{"behavior":{"mode":"enhanced","allow":["prompt"]},"prompt":{"mode":"custom","file":"/nonexistent/p.md"}}`), 0o600)
 	if _, err := Load(fp); err == nil {
 		t.Fatal("want error for missing prompt file")
 	}
@@ -875,7 +875,7 @@ func TestPromptFileOverride(t *testing.T) {
 	os.WriteFile(pf, []byte(want), 0o600)
 	cf := filepath.Join(dir, "c.json")
 	// 用 json.Marshal 拼路径：Windows 反斜杠必须转义，手工字符串拼接会产出非法 JSON。
-	cfgJSON, err := json.Marshal(map[string]any{"prompt": map[string]any{"mode": "custom", "file": pf}})
+	cfgJSON, err := json.Marshal(map[string]any{"behavior": map[string]any{"mode": "enhanced", "allow": []string{"prompt"}}, "prompt": map[string]any{"mode": "custom", "file": pf}})
 	if err != nil {
 		t.Fatal(err)
 	}

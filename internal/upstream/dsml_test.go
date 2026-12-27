@@ -157,15 +157,16 @@ func TestMarkupRepairJSONParam(t *testing.T) {
 	}
 }
 
-func TestMarkupRepairJSONParamFallbackToString(t *testing.T) {
-	// string 属性缺失且取值不是合法 JSON：退化为字符串，绝不丢值。
-	in := mkBlock(mkInvoke("exec_command", mkJSONParam("cmd", "ls -la")))
-	_, calls := repairAll(testTools, []string{in})
-	if len(calls) != 1 {
-		t.Fatalf("应还原 1 次调用，实际 %d", len(calls))
+func TestMarkupRepairJSONParamStrict(t *testing.T) {
+	for _, args := range []string{mkJSONParam("cmd", "ls -la"), mkParam("cmd", "a") + mkParam("cmd", "b"), mkParam("", "a")} {
+		in := mkBlock(mkInvoke("exec_command", args))
+		if out, calls := repairAll(testTools, []string{in}); out != in || len(calls) != 0 {
+			t.Fatalf("invalid parameters converted: %q %+v", out, calls)
+		}
 	}
-	if got := argsOf(t, calls[0].Arguments)["cmd"]; got != "ls -la" {
-		t.Fatalf("退化字符串取值错误: %#v", got)
+	in := mkBlock(mkInvoke("exec_command", mkJSONParam("id", "9007199254740993")))
+	if _, calls := repairAll(testTools, []string{in}); len(calls) != 1 || calls[0].Arguments != `{"id":9007199254740993}` {
+		t.Fatalf("lost precision: %+v", calls)
 	}
 }
 
@@ -367,8 +368,9 @@ func TestToolNameAllowlist(t *testing.T) {
 			{"type":"function","function":{"name":"write_stdin"}}]}`, []string{"exec_command", "write_stdin"}},
 		{"responses 裸 name", `{"tools":[{"type":"function","name":"exec_command"}]}`, []string{"exec_command"}},
 		{"旧版 functions", `{"functions":[{"name":"exec_command"}]}`, []string{"exec_command"}},
-		{"历史 tool_calls", `{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"exec_command"}}]}]}`, []string{"exec_command"}},
-		{"历史 function_call", `{"messages":[{"role":"assistant","function_call":{"name":"exec_command"}}]}`, []string{"exec_command"}},
+		{"历史 tool_calls", `{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"exec_command"}}]}]}`, nil},
+		{"历史 function_call", `{"messages":[{"role":"assistant","function_call":{"name":"exec_command"}}]}`, nil},
+		{"非函数", `{"tools":[{"type":"web_search","name":"exec_command"}]}`, nil},
 		{"无工具", `{"model":"x","messages":[]}`, nil},
 		{"空 tools", `{"tools":[]}`, nil},
 		{"非法 JSON", `{`, nil},
@@ -466,7 +468,7 @@ func TestRepairAggregatedResponseSkips(t *testing.T) {
 // --- 弱判定（名单为空，实测最常见的泄漏形态）--------------------------------
 
 // TestMarkupRepairWeakModeRealSample 生产场景回归：请求体里没有 tools 名单（tools 在
-// 中转环节丢失），夹具是真实泄漏正文。弱判定必须照样还原出 2 次调用。
+// 中转环节丢失），即使旧调用方要求弱判定，也不能转换。
 func TestMarkupRepairWeakModeRealSample(t *testing.T) {
 	raw, err := os.ReadFile("testdata/leaked_markup.txt")
 	if err != nil {
@@ -475,19 +477,16 @@ func TestMarkupRepairWeakModeRealSample(t *testing.T) {
 	r := NewMarkupRepair(nil, true)
 	out, calls := r.Feed(string(raw))
 	out += r.Flush()
-	if len(calls) != 2 {
-		t.Fatalf("弱判定应还原 2 次调用，实际 %d（out=%q）", len(calls), out)
+	if len(calls) != 0 || out != string(raw) || r.Enabled() {
+		t.Fatalf("undeclared markup changed: %q %+v", out, calls)
 	}
-	if strings.Contains(out, markupPipe) {
-		t.Fatalf("透出正文里仍残留标记: %q", out)
-	}
-	if r.Converted() != 2 || r.Seen() != 1 || r.Rejected() != 0 {
+	if r.Converted() != 0 || r.Seen() != 0 || r.Rejected() != 0 {
 		t.Fatalf("计数错误 converted=%d seen=%d rejected=%d", r.Converted(), r.Seen(), r.Rejected())
 	}
 }
 
-// TestMarkupRepairWeakModeNameShape 弱判定靠名字形态把关：标识符放行，占位符/畸形拒绝。
-func TestMarkupRepairWeakModeNameShape(t *testing.T) {
+// 即使声明了工具，仍须满足名字形态检查。
+func TestMarkupRepairDeclaredNameShape(t *testing.T) {
 	cases := []struct {
 		name   string
 		tool   string
@@ -504,7 +503,7 @@ func TestMarkupRepairWeakModeNameShape(t *testing.T) {
 	}
 	for _, tc := range cases {
 		in := mkBlock(mkInvoke(tc.tool, mkParam("cmd", "ls")))
-		r := NewMarkupRepair(nil, true)
+		r := NewMarkupRepair(map[string]bool{tc.tool: true}, false)
 		out, got := r.Feed(in)
 		out += r.Flush()
 		if ok := len(got) == 1; ok != tc.wantOK {
@@ -522,7 +521,7 @@ func TestMarkupRepairWeakModeStillRejectsMalformed(t *testing.T) {
 		markupOpen + mkInvoke("exec_command", mkParam("cmd", "ls")),
 	}
 	for i, in := range cases {
-		r := NewMarkupRepair(nil, true)
+		r := NewMarkupRepair(testTools, true)
 		out, calls := r.Feed(in)
 		out += r.Flush()
 		if len(calls) != 0 || out != in {
@@ -553,7 +552,7 @@ func TestMarkupRepairCountsOrphanInvoke(t *testing.T) {
 		"</" + markupPipe + "DSML" + markupPipe + " parameter>" +
 		"</" + markupPipe + "DSML" + markupPipe + " invoke>"
 
-	r := NewMarkupRepair(nil, true)
+	r := NewMarkupRepair(map[string]bool{"read_file": true}, false)
 	out, calls := r.Feed("前面一句\n" + orphan + "\n后面一句")
 	if len(calls) != 0 {
 		t.Fatalf("没包裹的块不该被转换，实际 %+v", calls)

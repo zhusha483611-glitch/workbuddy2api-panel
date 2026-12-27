@@ -98,6 +98,11 @@ const StreamInterruptedPayload = `{"error":{"message":"Upstream SSE stream faile
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
 func Aggregate(r io.Reader) (map[string]any, error) {
+	return (*MarkupRepair)(nil).Aggregate(r)
+}
+
+// Aggregate retains the distinction between explicit stop and DONE-only completion.
+func (repair *MarkupRepair) Aggregate(r io.Reader) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model     string
@@ -267,6 +272,12 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 							if c == nil {
 								continue
 							}
+							if repair.Enabled() {
+								d, _ := c["delta"].(map[string]any)
+								if len(ch) != 1 || (c["index"] != nil && c["index"] != float64(0)) || c["message"] != nil || excludesMarkup(d) {
+									repair = nil
+								}
+							}
 							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
 								finishReason = fr
 								sawFinish = true
@@ -374,6 +385,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// schema 校验的客户端收不到 total_tokens。已有 total 或二者缺一不补
 		// （不臆造：单边有值无法合成可信的 total）。
 		resp["usage"] = normalizeUsageCacheAliases(ensureUsageTotal(usage))
+	}
+	if sawFinish && repair.Enabled() {
+		repair.repairResponse(resp)
 	}
 	return resp, nil
 }
@@ -781,10 +795,6 @@ func WithModelEcho(name string) StreamOption {
 
 // WithMarkupRepair 注册「模型原生工具调用标记」修复器（见 dsml.go）。
 //
-// 上游在没有声明 tools 的请求里会把工具调用吐成标记文本，Codex 这类只执行结构化
-// function_call 的客户端于是把它当普通正文写进会话历史，回合直接结束、工具一次都没跑。
-// 挂上修复器后，这类标记在透传前被还原成 delta.tool_calls。
-//
 // 传 nil、或传入未启用的修复器 → 与不挂时逐字节一致。
 func WithMarkupRepair(r *MarkupRepair) StreamOption {
 	return func(o *streamOptions) { o.markup = r }
@@ -972,20 +982,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 
 	// 标记修复（见 dsml.go）：把上游正文里的原生工具调用标记还原成 delta.tool_calls。
 	// 未挂修复器 / 修复器未启用（客户端没声明过 tools）时整条流零改写零分配。
-	//   - repair：修复器本身；
-	//   - synthIdx：本流已还原的调用数（合成 index 接在上游最大 index 之后）；
-	//   - maxToolIdx：上游已用过的最大 tool_call index，避免合成 index 撞车；
-	//   - toolFinishSent：是否已发出过 finish_reason: tool_calls（供流尾兜底）；
-	//   - finishSeen：本流是否已向客户端写出过任一终态帧（finish_reason 非空）。
 	repair := o.markup
 	// 出站脱敏的占位符还原（issue #378）：进程内从未开启过脱敏时 rst 为 nil，零开销
 	var rst *streamRestore
 	if redactActiveFlag.Load() {
 		rst = newStreamRestore()
 	}
-	synthIdx := 0
-	maxToolIdx := -1
-	toolFinishSent := false
 	finishSeen := false
 	// errorSent 本流已向客户端写出过 error 帧（上游 error 透传 / 流内失败帧）：error 帧本身
 	// 就是终态，流尾不得再补截断终态——客户端按最后一个终态判结果，「截断」会盖掉「失败」。
@@ -1000,9 +1002,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return nil
 	}
 
-	// writeChunk 把一个 chunk 对象按规范白名单重建后写出并 flush，同时维护三件跨帧
-	// 状态：tool_calls name 收敛（每 index 仅首片带 name）、消息 id 续传、以及上游
-	// 已用过的最大 tool_call index（供标记修复接续编号）。
+	// writeChunk 规范化后写出并 flush，维护调用分片、消息 id 和终态。
 	// fallback 是规范化失败时的兜底原文（与修复前「marshal 失败即原样透传」一致）。
 	writeChunk := func(obj map[string]any, fallback string) error {
 		if rst != nil {
@@ -1049,20 +1049,6 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				if fr, _ := c["finish_reason"].(string); fr != "" {
 					finishSeen = true
 				}
-				d, _ := c["delta"].(map[string]any)
-				if d == nil {
-					continue
-				}
-				tcs, _ := d["tool_calls"].([]any)
-				for _, tci := range tcs {
-					tc, _ := tci.(map[string]any)
-					if tc == nil {
-						continue
-					}
-					if v, ok := tc["index"].(float64); ok && int(v) > maxToolIdx {
-						maxToolIdx = int(v)
-					}
-				}
 			}
 		}
 		raw, err := json.Marshal(normalizeFrame(obj))
@@ -1072,66 +1058,63 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return writeSSE(string(raw))
 	}
 
-	// repairFrame 在透传前跑标记修复，并把一帧展开成「可能多帧」：正文帧（标记被摘掉
-	// 后的可见文本）+ N 个 delta.tool_calls 帧 + 收尾 finish_reason 帧。没有命中标记
-	// 时原样返回入参帧（单元素），与修复前逐字节一致。
-	repairFrame := func(obj map[string]any) []map[string]any {
-		if repair == nil || !repair.Enabled() {
-			return []map[string]any{obj}
+	// Only hold a possible markup suffix. A later native call or non-stop terminal
+	// must still be able to veto conversion before clients see any synthetic call.
+	var held strings.Builder
+	textBytes := 0
+	flushText := func() error {
+		if held.Len() == 0 {
+			return nil
 		}
-		chs, ok := obj["choices"].([]any)
-		if !ok {
-			return []map[string]any{obj}
+		text := held.String()
+		held.Reset()
+		return writeChunk(map[string]any{"object": "chat.completion.chunk", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": text}}}}, "")
+	}
+	repairFrame := func(obj map[string]any) error {
+		if !repair.Enabled() {
+			return nil
 		}
-		var calls []MarkupCall
-		for _, ci := range chs {
-			c, ok := ci.(map[string]any)
-			if !ok {
-				continue
-			}
-			d, ok := c["delta"].(map[string]any)
-			if !ok {
-				continue
-			}
-			txt, ok := d["content"].(string)
-			if !ok || txt == "" {
-				continue
-			}
-			emit, got := repair.Feed(txt)
-			calls = append(calls, got...)
-			if emit == "" {
-				delete(d, "content")
-			} else {
-				d["content"] = emit
+		chs, _ := obj["choices"].([]any)
+		if len(chs) == 0 {
+			return nil
+		}
+		c, _ := chs[0].(map[string]any)
+		d, _ := c["delta"].(map[string]any)
+		txt, _ := d["content"].(string)
+		fr, _ := c["finish_reason"].(string)
+		textBytes += len(txt)
+		if len(chs) != 1 || c == nil || (c["index"] != nil && c["index"] != float64(0)) ||
+			c["message"] != nil || excludesMarkup(d) || textBytes > markupMaxBlockBytes || (fr != "" && fr != "stop") {
+			repair = nil
+			return flushText()
+		}
+		if held.Len() != 0 || strings.ContainsAny(txt, "<`~") {
+			held.WriteString(txt)
+			delete(d, "content")
+		}
+		if fr != "stop" {
+			return nil
+		}
+		r := repair
+		repair = nil
+		if held.Len() == 0 {
+			return nil
+		}
+		emit, calls := r.complete(held.String())
+		held.Reset()
+		held.WriteString(emit)
+		if err := flushText(); err != nil {
+			return err
+		}
+		for i, call := range calls {
+			if err := writeChunk(markupCallFrame(obj, i, call), ""); err != nil {
+				return err
 			}
 		}
-		if len(calls) == 0 {
-			// 本帧没命中标记；但本流此前还原过调用 → 把上游的 stop 收尾改写成
-			// tool_calls，客户端据此知道「回合以工具调用结束」而不是「模型只说了话」。
-			if synthIdx > 0 && rewriteFinishReason(obj, "tool_calls") {
-				toolFinishSent = true
-			}
-			return []map[string]any{obj}
+		if len(calls) > 0 {
+			c["finish_reason"] = "tool_calls"
 		}
-		// 命中：finish_reason 必须挪到工具调用帧之后，否则客户端在读到调用之前就
-		// 认为回合已经结束。注意「本帧本来没有 finish_reason」时**不得**补一帧收尾
-		// ——上游的收尾帧随后就到，补了会变成两个 finish_reason（后续那个由
-		// rewriteFinishReason 改写）。
-		fr := takeFinishReason(obj)
-		out := []map[string]any{obj}
-		for _, call := range calls {
-			idx := maxToolIdx + 1 + synthIdx
-			synthIdx++
-			out = append(out, markupCallFrame(obj, idx, call))
-		}
-		if fr != "" {
-			if fr == "stop" {
-				fr = "tool_calls"
-			}
-			out = append(out, finishOnlyFrame(obj, fr))
-			toolFinishSent = fr == "tool_calls"
-		}
-		return out
+		return nil
 	}
 
 	// writeRaw 原样写出一帧（绕过 normalizeFrame）并 flush。上游 error 帧（error-passthrough）
@@ -1140,6 +1123,10 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// （error 对象上加一个键，message/code/requestId 等原文不动；hintFn 为
 	// nil / 空串 / 非 JSON 帧 → 原样写出，零改写）。
 	writeRaw := func(payload string) error {
+		repair = nil
+		if err := flushText(); err != nil {
+			return err
+		}
 		if hint := frameGatewayHint(hintFn, payload); hint != "" {
 			payload = attachHintToErrorFrame(payload, hint)
 		}
@@ -1205,13 +1192,10 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			}
 			return 1, nil
 		}
-		// 标记修复：命中时一帧展开成多帧（正文帧 + 调用帧 + 收尾帧）；未命中单帧原样。
-		for _, ch := range repairFrame(obj) {
-			if werr := writeChunk(ch, payload); werr != nil {
-				return 0, werr
-			}
+		if err := repairFrame(obj); err != nil {
+			return 0, err
 		}
-		return 1, nil
+		return 1, writeChunk(obj, payload)
 	}
 
 	br = bufio.NewReaderSize(r, 64*1024)
@@ -1361,6 +1345,9 @@ readLoop:
 			if err == io.EOF {
 				break
 			}
+			if werr := flushText(); werr != nil {
+				return werr
+			}
 			return err
 		}
 	}
@@ -1373,31 +1360,8 @@ readLoop:
 			return werr
 		}
 	}
-	// 标记修复的尾部收尾：流结束时仍未判定的字节一律原文回吐（绝不吞字节，未闭合
-	// 的块连起始标记一起交还）；若本流还原过调用、但上游从未给出收尾帧，补一帧
-	// finish_reason: tool_calls，保证客户端不会把「工具调用回合」读成「模型只说了话」。
-	if repair != nil && repair.Enabled() {
-		if tail := repair.Flush(); tail != "" {
-			tailObj := map[string]any{
-				"object": "chat.completion.chunk",
-				"choices": []any{map[string]any{
-					"index": 0,
-					"delta": map[string]any{"content": tail},
-				}},
-			}
-			if werr := writeChunk(tailObj, ""); werr != nil {
-				return werr
-			}
-			validFrames++
-		}
-		// 只在「本流一个终态都没发过」时兜底：补了就是一条流两个 finish_reason，
-		// 而后一个会把前一个洗掉——最典型是 continue 层刚回放的 length 截断终态被
-		// 后补的 tool_calls 覆盖，客户端把中断的回合读成正常收尾。
-		if synthIdx > 0 && !toolFinishSent && !finishSeen {
-			if werr := writeChunk(finishOnlyFrame(map[string]any{}, "tool_calls"), ""); werr != nil {
-				return werr
-			}
-		}
+	if err := flushText(); err != nil {
+		return err
 	}
 	// 截断兜底：上游既没给 finish_reason，也没发 data: [DONE] 就 EOF —— 这是上游连接
 	// 说到一半断了，不是正常收尾。此前这种流只会补一个 [DONE]：chat 客户端看到「内容 +
@@ -1408,7 +1372,7 @@ readLoop:
 	// 客户端误判成「输出额度用尽」直接收尾。
 	// 只在本层一个终态都没发过时补（否则两个终态，后一个会洗掉前一个）；
 	// 已写出 error 帧同样算终态。
-	if (!upstreamDone || len(fragments) != 0) && !finishSeen && !toolFinishSent && !errorSent && validFrames > 0 {
+	if (!upstreamDone || len(fragments) != 0) && !finishSeen && !errorSent && validFrames > 0 {
 		// 客户端自己断开时上游只是被动跟随断连，这条不是上游故障——记 WARN 会把
 		// 真正的中断盖掉（错误汇总按类别聚合，噪音会挤掉信噪比）。归因交给 handler
 		// 的 interrupted 观测（499），这里只在客户端还在等时才告警。
@@ -1463,48 +1427,6 @@ func frameGatewayHint(hintFn func(string) string, payload string) string {
 	return strings.TrimSpace(hintFn(payload))
 }
 
-// attachHintToErrorFrame 在 error 帧的 error 对象上附加 gateway_hint 字段。
-// message/code/requestId 等既有键原样保留（只加不改）；非 JSON / 无 error 对象 →
-// payload 原样返回（宁可不加 hint 也不破坏原文透传）。
-// takeFinishReason 取出并删除所有 choice 的 finish_reason，返回第一个非空值。
-// 标记修复把一帧拆成多帧时需要它：finish_reason 必须落在工具调用帧之后，否则
-// 客户端在读到调用之前就认为回合结束了。
-func takeFinishReason(obj map[string]any) string {
-	fr := ""
-	chs, _ := obj["choices"].([]any)
-	for _, ci := range chs {
-		c, _ := ci.(map[string]any)
-		if c == nil {
-			continue
-		}
-		if v, ok := c["finish_reason"].(string); ok && v != "" && fr == "" {
-			fr = v
-		}
-		delete(c, "finish_reason")
-	}
-	return fr
-}
-
-// rewriteFinishReason 把 choice 上「已有且为 stop」的 finish_reason 改写成 want。
-// 本来就没有 finish_reason 的中间帧一律不动（绝不凭空造收尾），已有其他值
-// （length / content_filter 等）时也不动——那些收尾语义更需要被客户端看到。
-// 返回是否发生了改写。
-func rewriteFinishReason(obj map[string]any, want string) bool {
-	changed := false
-	chs, _ := obj["choices"].([]any)
-	for _, ci := range chs {
-		c, _ := ci.(map[string]any)
-		if c == nil {
-			continue
-		}
-		if v, ok := c["finish_reason"].(string); ok && v == "stop" {
-			c["finish_reason"] = want
-			changed = true
-		}
-	}
-	return changed
-}
-
 // markupCallFrame 以 src 帧为模板，构造一帧只带单个 delta.tool_calls 的 chunk。
 // id 不在这里写：交给 writeChunk 的 id 续传逻辑补齐（src 帧先写出，firstID 已就位）。
 func markupCallFrame(src map[string]any, idx int, call MarkupCall) map[string]any {
@@ -1525,24 +1447,7 @@ func markupCallFrame(src map[string]any, idx int, call MarkupCall) map[string]an
 	return frame
 }
 
-// finishOnlyFrame 构造一帧只带 finish_reason 的收尾 chunk（空 delta）。
-func finishOnlyFrame(src map[string]any, finish string) map[string]any {
-	frame := map[string]any{
-		"object": "chat.completion.chunk",
-		"choices": []any{map[string]any{
-			"index":         0,
-			"delta":         map[string]any{},
-			"finish_reason": finish,
-		}},
-	}
-	for _, k := range []string{"created", "model"} {
-		if v, ok := src[k]; ok && v != nil {
-			frame[k] = v
-		}
-	}
-	return frame
-}
-
+// attachHintToErrorFrame 只为 error 对象附加 gateway_hint，保留既有字段。
 func attachHintToErrorFrame(payload, hint string) string {
 	var obj map[string]any
 	if json.Unmarshal([]byte(payload), &obj) != nil {

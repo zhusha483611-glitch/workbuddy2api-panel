@@ -92,14 +92,16 @@
 | D7 | DONE | G3 | reader | S/continue、toolonly、narration、browser_complete：增强模式也必须尊重结构化工具禁令 | `none` 加工具历史、短答与 20k 用量不触发催促；不以文本推断授权，不能扩张客户端工具权限。S | a55dd50;ReaderTool 13 项及 S 两次通过;主审通过 |
 | D8 | DONE | D1,D2,D7 | handler | S/handler、U/sse、truncation：统一三条回程对上游原生工具批次的显式禁令、点名、并发约束，防误交付；本项专属测试与 continue_test 中断流断言 | 上游违背 none、点名或禁并行时无可执行片段，正常原生调用仍交付；三路径一致。S U | 50a6920+86fd6b8;NativeReturn 45 项、Legacy/Choice/Flush、S U 两次通过;主审通过 |
 | G4 | DONE | D5,D6,D8 | main | 主代理：串联托管入口和出站工具约束；核验路由、权限、预算均先于副作用 | 增强授权缺一即失效；外部结果内含指令仍是数据；混合工具及不支持组合明确失败，无重复执行。S U | a3af61a;117 项、S U 两次、定向 race 77 项;独立返工复核与主审通过 |
-| E1 | RUN | G4 | handler | S/handler、advisory、backoff：核对传输、上游错误、首帧否决、空流的重试资格与上限 | 确认未接受才安全重试；已发请求超时、部分输出、断流、取消、内容拒绝不盲重放；租约不泄漏。S | pi-E1;4ec992e;../fidelity-E1 |
-| E2 | RUN | G4 | listing | S/listing、codexmodels、modelsdev_shape、realmroute：按 A3 能力生成目录及候选判定 | 工具、视觉、并行、结构化、推理等硬约束不因切换域/别名而丢失；未知不充当可用备选。S | pi-E2;4ec992e;../fidelity-E2 |
-| E3 | RUN | G4 | client | U/client、timing：在真实模型出站边界记录每次调用的来源、时延、结果与原始终态 | 请求构造失败不计已发送，传输失败不计已生成；并发、超时和取消不串号或双计。U | pi-E3;4ec992e;../fidelity-E3 |
+| E1 | RUN | G4 | handler | S/handler、advisory、backoff，U/sse、truncation 仅重放否决状态：核对传输、上游错误、首帧否决、空流的重试资格与上限 | 确认未接受才安全重试；已发请求超时、部分输出、断流、取消、内容拒绝不盲重放；租约不泄漏。S | pi-E1;6ee1b44;../fidelity-E1;保留反例并纳入 E7 前置修复 |
+| E2 | DONE | G4 | listing | S/listing、codexmodels、modelsdev_shape、realmroute：按 A3 能力生成目录及候选判定 | 工具、视觉、并行、结构化、推理等硬约束不因切换域/别名而丢失；未知不充当可用备选。S | 1faadf6;E2、目录路由与 S 合入前后通过;主审通过 |
+| E3 | RUN | G4 | client | U/client、timing、proxy 与 internal/proxypool/transport（只接模型尝试边界）：在真实模型出站边界记录每次调用的来源、时延、结果与原始终态 | 请求构造失败不计已发送，传输失败不计已生成；并发、超时和取消不串号或双计。U | pi-E3;4ec992e;../fidelity-E3;退回 bd2b32b 代理逐跳观测与隐式重定向 |
 | E4 | DONE | G4 | event | S/logging、metrics_prom：沿用 requestTrace，关联 A4 的观测字段与请求归档 | 关日志不改变行为；缺失值区别于零；旧统计兼容，日志和指标不含正文或高基数敏感标签。O S | bc0fc15;E4 四项、O S 合入前后通过;主审通过 |
 | E5 | TODO | E1,E2 | handler | S/handler：把同一能力判定接到路由、别名、主动降级、模型限流和无账号备用出口 | 仅明确允许且能力满足才切模型；点名模型不静默替换；不兼容则保留原错误，记录实际服务模型。S | - |
-| E7 | TODO | G4 | reader | S/continue、starved、browser_complete、toolonly、narration：停止增强分段断流盲重试及失败后再次换段，拒绝与终态冲突不得增强 | 主段/后续段无终态、失败降级、拒绝均不再发，合法 length 仍可显式续写；保留已计费用量与取消。S | - |
+| E7 | DONE | G4 | reader | S/continue、starved、browser_complete、toolonly、narration：停止增强分段断流盲重试及失败后再次换段，拒绝与终态冲突不得增强 | 主段/后续段无终态、失败降级、拒绝均不再发，合法 length 仍可显式续写；保留已计费用量与取消。S | dc245e4;E7、Continue、ReaderTool、S 合入前后通过;主审通过 |
 | E6 | TODO | E3,E4,E7 | reader | S/continue、searchtool、imagetool：分段、托管探测和工具执行分类记账 | 首次、探测、续写、被丢弃段、工具执行、关闭连接逐项核对；已知用量不漏不重。S O | - |
-| G5 | TODO | E5,E6 | main | 主代理：接通 S/handler 各路径、请求事件和最终账单，复核原始与客户端终态 | 用假 Transport 计数对账：普通 1、拒绝前 0、显式多段按实际次数；`attempts` 不替代真实调用数。S U O | - |
+| E8 | TODO | G4 | payload | U/headers、payload、reasoning_mirror、sanitize：在原准备过程内标记真实发生的增强变换；供 G5 接线 | 仅实际发生的 history、prompt、budget、thinking，Native/无操作不误报；纯原因码，普通请求不加整段解析。U | - |
+| E9 | TODO | E4 | responses | S/responses、messages：从协议实际交付出口记录归档返回终态 | Responses completed/incomplete/failed 与 Messages end_turn/refusal/tool_use/max_tokens/error 覆盖同步、流式和伪流，关日志不影响行为。S | - |
+| G5 | TODO | E5,E6,E8,E9 | main | 主代理：接通 S/handler 各路径、请求事件和最终账单，复核原始与客户端终态 | 用假 Transport 计数对账：普通 1、拒绝前 0、显式多段按实际次数；`attempts` 不替代真实调用数。S U O | - |
 | F1 | TODO | G5 | panel | P/config、index.html、app.js：模式、逐项授权、冲突提示、重启提示与生效策略 | Native 下增强不可误开；往返保存不丢未展示键、环境托管值或旧设置；键盘可操作。P C | - |
 | F2 | TODO | F1 | panel | P/index.html、app.js：在请求事件中显示变换原因、模型、终态、尝试与账单差异 | 新旧记录都能展示；未知不显示为零，转义动态内容；不需要开启上下文归档。P O | - |
 | F3 | TODO | G5 | docs | 根 `README.md`：纠正提示词默认值，列模式、旧配置迁移、能力限制、回滚与自检 | 示例与 `config.example.json`、实际运行值一致；说明 native 不等于上游支持所有能力。C | - |
@@ -197,3 +199,5 @@ go build ./...
 - D8 / 1d4b229 → 50a6920 + 86fd6b8 / 静态预审、主审退回：旧式调用绕过 none、跨 choice 工具拼接。新增 Legacy 和 Choice 先红后绿，NativeReturn 45 项、Flush、S U 独立与集成 8e63a69 通过。流式仅延后工具批次，正文、推理继续增量输出。
 - G4 / b21e1fa → a3af61a / 托管请求错误、每跳完整 JSON 与回执尺寸、终答直交、会话及提示词、出图准入、配额租约、精度与推理检查返工。二次退回补足最低搜索回执、迟到 SSE 错误、混合拒绝和冲突终态。独立复核通过，定向 117 项及 S U 合入前后通过，定向 race 77 项通过（排除 fallback）。独立 overlay 12/13，6004 后仍可能切至不支持工具的 b，E2/E5 必须复验；各探测段计量 E3/E4/E6/G5 接线。
 - E4 / 4ec992e → bc0fc15 / TestE4 四组、归档与指标、O S 独立复核与合入后通过。核对快照复制、旧 attempts、0 与未知、低基数固定标签、非聊天入口不记；G5 接入真实回调和协议终态。
+- E2 / 4ec992e → 1faadf6 / TestE2Candidate、TestE2Catalog 及模型目录、路由与 S 独立和集成 492998f 通过。候选需有明确硬能力证据；原模型未知不拒绝。6004 行为待 E5 使用 candidateAllowed；G5 清理 modelList 中不再需要的静态猜值计算。
+- E7 / 370f422 → dc245e4 / 主审与独立预检发现增强断流仍二次生成；首段及后续 EOF、换段 403/500/超时、拒绝与冲突终态反例修复。E7、Continue、ReaderTool、账单及 S 合入前后通过；E1 初次仅交付失败反例，基线更新至 6ee1b44 接续处理。

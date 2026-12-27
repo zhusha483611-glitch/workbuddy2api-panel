@@ -22,6 +22,8 @@ type searchToolFake struct {
 	chatBodies []string
 	searchQ    []string
 	searchFail bool
+	onSearch   func()
+	streams    []string
 }
 
 func (f *searchToolFake) client() *upstream.Client {
@@ -34,6 +36,9 @@ func (f *searchToolFake) client() *upstream.Client {
 				}
 				_ = json.Unmarshal(raw, &q)
 				f.searchQ = append(f.searchQ, q.Query)
+				if f.onSearch != nil {
+					f.onSearch()
+				}
 				if f.searchFail {
 					return &http.Response{StatusCode: 500, Header: jsonHdr(),
 						Body: io.NopCloser(strings.NewReader(`{"code":500,"msg":"boom"}`))}, nil
@@ -46,6 +51,9 @@ func (f *searchToolFake) client() *upstream.Client {
 			}
 			f.chatCalls++
 			f.chatBodies = append(f.chatBodies, decodeUpstreamBody(raw))
+			if f.chatCalls <= len(f.streams) {
+				return &http.Response{StatusCode: 200, Header: sseHdr(), Body: io.NopCloser(strings.NewReader(f.streams[f.chatCalls-1]))}, nil
+			}
 			if f.chatCalls == 1 {
 				return &http.Response{StatusCode: 200, Header: sseHdr(),
 					Body: io.NopCloser(strings.NewReader(webSearchCallStream()))}, nil
@@ -82,7 +90,7 @@ func messagesBodyWithTools(tools string) string {
 
 func newSearchToolHandler(f *searchToolFake) *Handler {
 	p := testPoolWith(&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
-	return NewHandler(Config{Pool: p, Upstream: f.client()})
+	return NewHandler(Config{Pool: p, Upstream: f.client(), Policy: livecfg.HostedSearch})
 }
 
 // TestMessagesWebSearchToolRuns 声明 web_search 的 /v1/messages：
@@ -121,7 +129,8 @@ func TestMessagesWebSearchToolRuns(t *testing.T) {
 	var final map[string]any
 	_ = decodeJSON(f.chatBodies[len(f.chatBodies)-1], &final)
 	last := lastMessage(final)
-	if !strings.Contains(last, "http://scjdglj.gxzf.example/1.shtml") || !strings.Contains(last, "联网检索结果") {
+	msgs := final["messages"].([]any)
+	if len(msgs) != 3 || msgs[1].(map[string]any)["role"] != "assistant" || msgs[2].(map[string]any)["role"] != "tool" || msgs[2].(map[string]any)["tool_call_id"] != "call_1" || !upstream.ValidChatHistory(msgs) || !strings.Contains(last, "http://scjdglj.gxzf.example/1.shtml") || !strings.Contains(last, "每年一次年度综合检查") {
 		t.Fatalf("最终调用未注入检索结果: %v", last)
 	}
 	// ⑥ 最终调用不得再带 web_search 声明——否则模型可能回一个服务端 tool_use，
@@ -146,7 +155,7 @@ func TestMessagesWebSearchToolRuns(t *testing.T) {
 	if use == nil || res == nil {
 		t.Fatalf("缺服务端工具块（%v）: %s", blocks, body)
 	}
-	if asString(use["name"]) != "web_search" || asString(use["id"]) != asString(res["tool_use_id"]) {
+	if use["id"] != "call_1" || asString(use["name"]) != "web_search" || asString(use["id"]) != asString(res["tool_use_id"]) {
 		t.Fatalf("server_tool_use 与结果块未配对: %v / %v", use, res)
 	}
 	if !strings.Contains(body, "http://scjdglj.gxzf.example/1.shtml") {
@@ -293,6 +302,10 @@ func TestMessagesWebSearchToolFailsLoudly(t *testing.T) {
 	if !strings.Contains(last, "失败") {
 		t.Fatalf("检索失败必须显形给模型: %s", last)
 	}
+	blocks, _ := sseBlocks(t, rec.Body.String())
+	if len(f.searchQ) != 1 || len(blocks) < 2 || blocks[0]["id"] != "call_1" || blocks[1]["tool_use_id"] != "call_1" || blocks[1]["content"].(map[string]any)["type"] != "web_search_tool_result_error" || !upstream.ValidChatHistory(reqBody(t, last)["messages"].([]any)) {
+		t.Fatalf("unpaired search error: %v", blocks)
+	}
 	if strings.Contains(last, "http://scjdglj") {
 		t.Fatal("检索失败却带上了并没有取到的结果")
 	}
@@ -417,7 +430,7 @@ func TestHostedWebSearchSwitchOffSkipsProbe(t *testing.T) {
 		f := &searchToolFake{}
 		p := testPoolWith(&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
 		h := NewHandler(Config{Pool: p, Upstream: f.client(),
-			Live: livecfg.New(livecfg.Snapshot{WebSearchOff: true})})
+			Policy: livecfg.HostedSearch, Live: livecfg.New(livecfg.Snapshot{WebSearchOff: true})})
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
 		if rec.Code != 200 {

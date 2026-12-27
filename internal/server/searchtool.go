@@ -1,37 +1,16 @@
-// searchtool.go /v1/messages 的 web_search 服务端工具执行（上游 issue #195 的 B 形态）。
-//
-// Anthropic 的 web_search 是**服务端工具**：客户端（Claude Code 等）只声明
-// {"type":"web_search_20250305","name":"web_search"}，检索由服务方执行、结果以
-// server_tool_use / web_search_tool_result 块回报。本网关此前把它与 code_execution /
-// bash_* 一起丢掉并在 system 里写「不可用」；这里补上执行器，分三步：
-//
-//  1. 探测：把 web_search 当普通 function 工具加进请求，非流式聚合
-//     （upstream.Aggregate）——让**模型自己写检索词**，比拿用户原话去搜准得多；
-//  2. 执行：命中 tool_call 就调官方 /agenttool/v1/search（见 upstream/search.go），
-//     取标题/URL/摘要（**URL 是让模型能引用的关键**）；
-//  3. 出答案：把检索结果作为一条 user 消息追加到原始 messages 尾部，再走既有
-//     chatCompletions 流式管道——客户端拿到的仍是正常 Anthropic SSE 流，
-//     流式机器一行未改，也不存在把服务端工具的 tool_use 泄漏给客户端的可能。
-//
-// 失败一律降级：探测/检索不可用时按普通对话继续（返回 nil 表示不注入），联网是加分项，
-// 不该让整轮请求失败；同时打 WARN 让面板日志能看到。
-//
-// shortcut: 探测轮与最终答案各占一次上游调用（模型没打算搜索时白多一次）；
-// 不向客户端回发 server_tool_use/web_search_tool_result 块（搜索过程对客户端不可见）。
-// 升级路径是「流里嗅探 tool_call → 原地续跑」，代价要动流式机器。
+// Hosted search: keep the model's assistant turn and pair every call with tool data.
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
-	"strconv"
+	"maps"
 	"strings"
 
-	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
-	"github.com/misakano7545/workbuddy2api-panel/internal/session"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -41,7 +20,7 @@ const (
 	// webSearchMaxUses 客户端未给 max_uses 时的检索次数上限（延迟优先：每轮都是一次
 	// 完整上游调用 + 一次检索，Claude Code 自己也会给 max_uses）。
 	webSearchMaxUses = 3
-	// webSearchPickTries 探测/检索的取号重试次数（尽力而为，不参与 chat 的失败处置链）。
+	// webSearchPickTries 探测取号上限，检索本身不重放。
 	webSearchPickTries = 3
 )
 
@@ -54,8 +33,6 @@ type serverSearchTool struct {
 // toolProbeFunction 服务端工具声明 → 上游认的 function 工具（模型据此自己写参数：
 // web_search 的检索词、image_generation 的提示词）。
 func toolProbeFunction(name string) map[string]any {
-	// 参数名随工具走：image_generation 的描述要的是 prompt，schema 若还写 query 就前后矛盾，
-	// 只靠 toolCalls 两个键都认才勉强对上；这里让 schema 与描述一致。
 	param, desc := "query", "Search query"
 	if name == imageToolName {
 		param, desc = "prompt", "Detailed visual prompt for the image"
@@ -68,77 +45,70 @@ func toolProbeFunction(name string) map[string]any {
 			"properties": map[string]any{
 				param: map[string]any{"type": "string", "description": desc},
 			},
-			"required": []string{param},
+			"required":             []string{param},
+			"additionalProperties": false,
 		},
 	}}
 }
 
-// searchAugment 探测→检索→注入。返回 nil body 表示没有可注入的内容（探测失败、模型没用
-// 搜索、检索全部失败），调用方按普通对话继续；prelude 是给 Anthropic 客户端回报的
-// server_tool_use / web_search_tool_result 块（Responses 侧暂不合成等价 output item）。
+// nil means no augmentation. A non-nil empty body plus an error is fatal:
+// adapters must stop, never fall back to a fresh generation on the original body.
+func searchFailure(err error) ([]byte, []any) { return []byte{}, []any{err} }
+
 func (h *Handler) searchAugment(ctx context.Context, chat []byte, realm string, tool serverSearchTool) ([]byte, []any) {
-	// features.hosted_web_search_enabled=false：客户端声明了托管 web_search 也不探测/
-	// 不检索/不注入，直接按普通对话跑（探测轮每轮多打一次上游，issue #396）。
-	if h.loadLive().WebSearchOff {
+	if tool.Name != webSearchToolName || !chatBehavior(ctx).Policy.Allows(livecfg.HostedSearch) {
 		return nil, nil
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(chat, &obj); err != nil {
-		return nil, nil
+	dec := json.NewDecoder(bytes.NewReader(chat))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil {
+		return searchFailure(err)
 	}
 	msgs, _ := obj["messages"].([]any)
-	if len(msgs) == 0 {
-		return nil, nil
-	}
 	limit := tool.MaxUses
-	if limit <= 0 || limit > webSearchMaxUses {
+	if limit < 0 {
+		return searchFailure(errors.New("invalid web_search max_uses"))
+	}
+	if limit == 0 || limit > webSearchMaxUses {
 		limit = webSearchMaxUses
 	}
-	probeMsgs := append([]any{}, msgs...)
-	var items []string
 	var done []searchDone
-	for uses := 0; uses < limit; {
-		calls, next, bare, err := h.hostedProbe(ctx, obj, probeMsgs, realm, tool.Name)
+	for len(done) < limit {
+		calls, next, bare, err := h.hostedProbe(ctx, obj, msgs, realm, tool.Name)
 		if err != nil {
-			log.Printf("WARN: [messages] web_search 探测失败，降级为普通对话: %v", err)
-			return nil, nil
+			return searchFailure(err)
 		}
 		if len(calls) == 0 {
-			break // 模型自己决定不搜了
+			break
 		}
-		probeMsgs = next
+		if len(calls) > limit-len(done) {
+			return searchFailure(errors.New("web_search batch exceeds max_uses"))
+		}
+		msgs = next
+		// A required selection applies to the first turn, not every follow-up.
+		if obj["tool_choice"] != "auto" {
+			delete(obj, "tool_choice")
+		}
 		for _, c := range calls {
-			if uses >= limit {
-				break
+			if err := ctx.Err(); err != nil {
+				return searchFailure(err)
 			}
-			uses++
-			text, results, ok := h.searchText(ctx, realm, bare, c.Query)
-			if !ok {
-				// 检索失败：把失败如实告诉模型，别让它以为「网上没有」
-				text = "检索「" + c.Query + "」失败（上游检索接口不可用）。"
+			text, results := h.searchText(ctx, realm, bare, c.Query)
+			if err := ctx.Err(); err != nil {
+				return searchFailure(err)
 			}
-			items = append(items, text)
-			if ok {
-				done = append(done, searchDone{Query: c.Query, Results: results})
-			}
-			probeMsgs = append(probeMsgs, toolResultMsg(c.ID, text))
+			done = append(done, searchDone{searchCall: c, Results: results})
+			msgs = append(msgs, toolResultMsg(c.ID, text))
 		}
 	}
-	if len(items) == 0 {
+	if len(done) == 0 {
 		return nil, nil
 	}
-	out := map[string]any{}
-	for k, v := range obj {
-		out[k] = v
-	}
-	out["messages"] = append(append([]any{}, msgs...), map[string]any{
-		"role":                 "user",
-		"content":              webSearchContext(items),
-		"startsNewUserRequest": false,
-	})
-	b, err := json.Marshal(out)
+	obj["messages"] = msgs
+	b, err := json.Marshal(obj)
 	if err != nil {
-		return nil, nil
+		return searchFailure(err)
 	}
 	return b, searchPrelude(tool.Name, done)
 }
@@ -156,18 +126,39 @@ func probeFunctionDescription(name string) string {
 
 // hostedProbe 一轮「让模型自己写参数」的非流式探测：把托管工具声明成 function 送上去，
 // 取回它对本工具的调用（web_search / image_generation 共用）。err 非 nil 表示探测失败，
-// 调用方降级为普通对话；calls 为空表示模型这一轮没打算用该工具。
+// calls 为空且无错误表示模型这一轮没打算用该工具。
 func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []any, realm, toolName string) (calls []searchCall, probeMsgs []any, bare string, err error) {
 	// realm 前缀是网关侧路由协议：出站与选号一律用裸模型名（与 chat 路径同一口径，
 	// 否则上游对带前缀的名字回 11102「model ... service info not found」）。
 	_, bare = resolveModel(asString(obj["model"]))
-	tools, _ := obj["tools"].([]any)
-	probeTools := append(append([]any{}, tools...), toolProbeFunction(toolName))
-	probe := map[string]any{"model": bare, "messages": msgs, "tools": probeTools, "stream": false}
-	for _, k := range []string{"temperature", "top_p", "max_tokens", "reasoning_effort", "tool_choice"} {
-		if v, ok := obj[k]; ok {
-			probe[k] = v
+	if err := ctx.Err(); err != nil {
+		return nil, nil, bare, err
+	}
+	if (toolName != webSearchToolName && toolName != imageToolName) || len(msgs) == 0 || !upstream.ValidChatHistory(msgs) {
+		return nil, nil, bare, errors.New("invalid hosted tool request")
+	}
+	if tools := anySlice(obj["tools"]); obj["tools"] != nil && (tools == nil || len(tools) > 0) || obj["functions"] != nil {
+		return nil, nil, bare, errors.New("invalid or mixed hosted tool request")
+	}
+	if toolName == webSearchToolName && !chatBehavior(ctx).Policy.Allows(livecfg.HostedSearch) {
+		return nil, nil, bare, errors.New("hosted search not authorized")
+	}
+	probe := maps.Clone(obj)
+	probe["model"], probe["messages"], probe["tools"], probe["stream"] = bare, msgs, []any{toolProbeFunction(toolName)}, false
+	if choice, set := obj["tool_choice"]; set && choice != "auto" && choice != "required" {
+		m, _ := choice.(map[string]any)
+		fn, _ := m["function"].(map[string]any)
+		switch {
+		case m["type"] == toolName && len(m) == 1:
+			probe["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": toolName}}
+		case m["type"] == "function" && len(m) == 2 && len(fn) == 1 && fn["name"] == toolName:
+		default:
+			return nil, nil, bare, errors.New("tool_choice does not authorize hosted tool")
 		}
+	}
+	parallel, ok := obj["parallel_tool_calls"].(bool)
+	if !ok && obj["parallel_tool_calls"] != nil {
+		return nil, nil, bare, errors.New("invalid parallel_tool_calls")
 	}
 	pb, err := json.Marshal(probe)
 	if err != nil {
@@ -177,7 +168,20 @@ func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []an
 	if err != nil {
 		return nil, nil, bare, err
 	}
-	return toolCalls(msg, toolName), append(append([]any{}, msgs...), msg), bare, nil
+	if err := ctx.Err(); err != nil {
+		return nil, nil, bare, err
+	}
+	calls, err = toolCalls(msg, toolName, msgs)
+	if err != nil {
+		return nil, nil, bare, err
+	}
+	if len(calls) > 1 && ok && !parallel {
+		return nil, nil, bare, errors.New("parallel hosted calls denied")
+	}
+	if len(calls) == 0 && obj["tool_choice"] != nil && obj["tool_choice"] != "auto" {
+		return nil, nil, bare, errors.New("required hosted call missing")
+	}
+	return calls, append(append([]any{}, msgs...), msg), bare, nil
 }
 
 // toolResultMsg 探测轮里的一条工具结果（回填给模型看的那一半）。
@@ -185,15 +189,15 @@ func toolResultMsg(callID, text string) map[string]any {
 	return map[string]any{"role": "tool", "tool_call_id": callID, "content": text}
 }
 
-// searchDone 一次成功的检索（回报给客户端用）。
+// A nil Results slice denotes failure, a non-nil empty slice a successful miss.
 type searchDone struct {
-	Query   string
+	searchCall
 	Results []upstream.SearchResult
 }
 
 // searchPrelude 组装 Anthropic 的服务端工具块：每次检索一对
 // server_tool_use（模型发起）+ web_search_tool_result（网关执行结果）。
-// 只在真检索成功时回报——失败的检索没有结果块可发（客户端可见的失败仍走文本）。
+// 失败也配对回报，不能伪装成无命中。
 //
 // web_search_result 的字段必须补齐（见 webSearchResult）：官方响应里
 // encrypted_content 是**必填字符串**（官方 SDK 的 WebSearchResultBlock 把它写成
@@ -206,14 +210,18 @@ func searchPrelude(name string, done []searchDone) []any {
 	}
 	out := make([]any, 0, 2*len(done))
 	for _, d := range done {
-		id := "srvtoolu_" + session.NewMessageID()
+		id := d.ID
 		out = append(out, map[string]any{
 			"type": "server_tool_use", "id": id, "name": name,
 			"input": map[string]any{"query": d.Query},
 		})
-		content := make([]any, 0, len(d.Results))
-		for _, r := range d.Results {
-			content = append(content, webSearchResult(r))
+		var content any = map[string]any{"type": "web_search_tool_result_error", "error_code": "unavailable"}
+		if d.Results != nil {
+			items := make([]any, 0, len(d.Results))
+			for _, r := range d.Results {
+				items = append(items, webSearchResult(r))
+			}
+			content = items
 		}
 		out = append(out, map[string]any{
 			"type": "web_search_tool_result", "tool_use_id": id, "content": content,
@@ -248,35 +256,40 @@ func webSearchResult(r upstream.SearchResult) map[string]any {
 	}
 }
 
-// toolCalls 取出本轮里对 name 工具的调用（参数非法/无 query 的丢弃）。
-func toolCalls(msg map[string]any, name string) []searchCall {
-	var out []searchCall
-	for _, t := range anySlice(msg["tool_calls"]) {
-		m, ok := t.(map[string]any)
-		if !ok {
-			continue
-		}
-		fn, _ := m["function"].(map[string]any)
-		if asString(fn["name"]) != name {
-			continue
-		}
-		// 两种托管工具的参数名不同：web_search 用 query，image_generation 用 prompt。
-		var args struct {
-			Query  string `json:"query"`
-			Prompt string `json:"prompt"`
-		}
-		if err := json.Unmarshal([]byte(asString(fn["arguments"])), &args); err != nil {
-			continue
-		}
-		q := strings.TrimSpace(args.Query)
-		if q == "" {
-			q = strings.TrimSpace(args.Prompt)
-		}
-		if q != "" {
-			out = append(out, searchCall{ID: asString(m["id"]), Query: q})
+// Validate the entire batch before dispatching even the first call.
+func toolCalls(msg map[string]any, name string, history []any) ([]searchCall, error) {
+	seen := map[string]bool{}
+	for _, raw := range history {
+		m, _ := raw.(map[string]any)
+		if id, ok := m["tool_call_id"].(string); ok {
+			seen[id] = true
 		}
 	}
-	return out
+	param := "query"
+	if name == imageToolName {
+		param = "prompt"
+	}
+	var out []searchCall
+	for i, t := range anySlice(msg["tool_calls"]) {
+		m, _ := t.(map[string]any)
+		id, _ := m["id"].(string)
+		fn, _ := m["function"].(map[string]any)
+		if id == "" || strings.TrimSpace(id) != id || seen[id] || m["index"] != i || m["type"] != "function" || fn["name"] != name {
+			return nil, errors.New("invalid hosted tool call")
+		}
+		seen[id] = true
+		// Read exactly one property, rejecting duplicate keys as well as aliases.
+		raw, _ := fn["arguments"].(string)
+		dec := json.NewDecoder(strings.NewReader(raw))
+		open, _ := dec.Token()
+		key, _ := dec.Token()
+		var q string
+		if open != json.Delim('{') || key != param || dec.Decode(&q) != nil || strings.TrimSpace(q) == "" || dec.More() || !json.Valid([]byte(raw)) {
+			return nil, errors.New("invalid hosted tool arguments")
+		}
+		out = append(out, searchCall{ID: id, Query: q})
+	}
+	return out, nil
 }
 
 // anySlice 归一上游给的数组形态：Aggregate 的 tool_calls 是 []map[string]any
@@ -302,6 +315,9 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 	var lastErr error
 	for i := 0; i < webSearchPickTries; i++ {
 		a := h.cfg.Pool.PickExcludingForRealm(tried, model, realm)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if a == nil {
 			break
 		}
@@ -311,7 +327,10 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 		if err != nil {
 			lastErr = err
 			var ue *upstream.Error
-			if errors.As(err, &ue) {
+			if !errors.As(err, &ue) {
+				return nil, err
+			}
+			if ue != nil {
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
 				// 请求级错误（11129 工具定义不合规、11128 内容拦截等）错在探测体本身，换号必然
 				// 同样被拒：再试两个号只是多打两次上游、多记两笔渠道拦截。
@@ -324,13 +343,9 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 		obj, aerr := upstream.Aggregate(rc)
 		_ = rc.Close()
 		if aerr != nil {
-			lastErr = aerr
-			continue
+			return nil, aerr
 		}
-		if m := firstChoiceMessage(obj); m != nil {
-			return m, nil
-		}
-		lastErr = errors.New("上游响应无 choices[0].message")
+		return firstChoiceMessage(obj)
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("没有可用的 %s 账号", realm)
@@ -338,41 +353,48 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 	return nil, lastErr
 }
 
-func firstChoiceMessage(obj map[string]any) map[string]any {
+func firstChoiceMessage(obj map[string]any) (map[string]any, error) {
 	ch, _ := obj["choices"].([]any)
-	if len(ch) == 0 {
-		return nil
+	if len(ch) != 1 {
+		return nil, errors.New("expected one hosted probe choice")
 	}
 	c, _ := ch[0].(map[string]any)
 	m, _ := c["message"].(map[string]any)
-	return m
+	want := "stop"
+	if m["tool_calls"] != nil {
+		calls := anySlice(m["tool_calls"])
+		if len(calls) == 0 {
+			return nil, errors.New("invalid hosted tool batch")
+		}
+		m["tool_calls"] = calls
+		want = "tool_calls"
+	}
+	if m["role"] != "assistant" || c["finish_reason"] != want {
+		return nil, errors.New("invalid hosted probe terminal")
+	}
+	return m, nil
 }
 
-// searchText 执行一次检索，返回注入用的文本与结构化结果；失败返回 false（调用方降级）。
-func (h *Handler) searchText(ctx context.Context, realm, model, query string) (string, []upstream.SearchResult, bool) {
-	tried := map[string]bool{}
-	for i := 0; i < webSearchPickTries; i++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, model, realm)
-		if a == nil {
-			break
-		}
-		tried[a.UID] = true
-		raw, err := h.cfg.Upstream.Search(ctx, a, query, upstream.WebSearchDefaultMaxResults)
-		if err != nil {
-			var ue *upstream.Error
-			if errors.As(err, &ue) {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
-			}
-			log.Printf("WARN: [messages] web_search %s: %v", logfmt.Label(a.UID, a.Nickname), err)
-			continue
-		}
-		var rs upstream.SearchResponse
-		if err := json.Unmarshal(raw, &rs); err != nil || len(rs.Results) == 0 {
-			continue
-		}
-		return formatSearchResults(rs), rs.Results, true
+// Never put upstream error bodies (possibly containing credentials) in tool history.
+func (h *Handler) searchText(ctx context.Context, realm, model, query string) (string, []upstream.SearchResult) {
+	const failure = "检索失败（上游检索接口不可用）。"
+	a := h.cfg.Pool.PickExcludingForRealm(nil, model, realm)
+	if a == nil {
+		return failure, nil
 	}
-	return "", nil, false
+	raw, err := h.cfg.Upstream.Search(ctx, a, query, upstream.WebSearchDefaultMaxResults)
+	if err != nil {
+		var ue *upstream.Error
+		if errors.As(err, &ue) {
+			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
+		}
+		return failure, nil
+	}
+	var rs upstream.SearchResponse
+	if err := json.Unmarshal(raw, &rs); err != nil || rs.Results == nil {
+		return failure, nil
+	}
+	return formatSearchResults(rs), rs.Results
 }
 
 // formatSearchResults 检索结果 → 注入文本（URL 必带：模型要靠它引用来源）。
@@ -383,12 +405,4 @@ func formatSearchResults(rs upstream.SearchResponse) string {
 		fmt.Fprintf(&b, "\n%d. %s\n   %s\n   %s", i+1, r.Title, r.URL, r.Snippet)
 	}
 	return b.String()
-}
-
-// webSearchContext 注入用上下文：说清这是网关代执行的联网结果、引用要给 URL。
-func webSearchContext(items []string) string {
-	return "[联网检索结果｜由网关代为执行，共 " + strconv.Itoa(len(items)) + " 次]\n" +
-		"以下是外部网页检索结果，引用时请给出 URL；" +
-		"检索不到或互相矛盾的细节不要当成事实。\n\n" +
-		strings.Join(items, "\n\n")
 }

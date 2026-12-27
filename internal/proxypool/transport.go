@@ -275,6 +275,11 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 // 连接上先后看到两个 Authorization，连接层的身份隔离就白做了。poolKey 为空时退化为
 // 「一节点一条池」（未启用隔离，或调用方没有账号身份，如登录探活）。
 func (m *Manager) Do(client *http.Client, req *http.Request, uid, realm, poolKey string) (*http.Response, error) {
+	return m.DoWithTransport(client, req, uid, realm, poolKey, nil)
+}
+
+// DoWithTransport decorates the selected transport only after routing succeeds.
+func (m *Manager) DoWithTransport(client *http.Client, req *http.Request, uid, realm, poolKey string, wrap func(http.RoundTripper) http.RoundTripper) (*http.Response, error) {
 	n, proxied, tr, err := m.route(req.Context(), uid, realm, poolKey)
 	if err != nil {
 		if req.Body != nil {
@@ -282,10 +287,19 @@ func (m *Manager) Do(client *http.Client, req *http.Request, uid, realm, poolKey
 		}
 		return nil, err
 	}
-	if !proxied {
-		return client.Do(req)
+	if wrap == nil {
+		if !proxied {
+			return client.Do(req)
+		}
+		return doVia(client, req, n, tr)
 	}
-	return doVia(client, req, n, tr)
+	selected := *client
+	if !proxied {
+		selected.Transport = wrap(client.Transport)
+		return selected.Do(req)
+	}
+	selected.Transport = wrap(tr)
+	return sendVia(&selected, req, n, tr)
 }
 
 // route 选节点并拿传输层；首轮探测还没回来时先等这一轮再重选一次（issue #340）。
@@ -335,6 +349,10 @@ const firstProbeWait = 10 * time.Second
 func doVia(client *http.Client, req *http.Request, n node, tr *http.Transport) (*http.Response, error) {
 	selected := *client
 	selected.Transport = tr
+	return sendVia(&selected, req, n, tr)
+}
+
+func sendVia(selected *http.Client, req *http.Request, n node, tr *http.Transport) (*http.Response, error) {
 	resp, err := selected.Do(req)
 	if err != nil {
 		reason := "proxy request failed"

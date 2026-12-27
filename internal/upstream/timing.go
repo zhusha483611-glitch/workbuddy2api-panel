@@ -7,10 +7,20 @@
 //	Prep 本地准备（脱敏 / effort 注入 / 缓存键 / 建请求对象）
 //	Do   上游 Do 往返（含建连 + 首字节）；global 的路径 fallback 逐次累加
 //
-// 各字段零值 = 未测量（不是 0ms）；nil *ChatTiming 调用方零开销、零行为变化。
+// 耗时零值 = 未测量（不是 0ms）。Observe 独立于耗时出参。
 package upstream
 
-import "time"
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+)
 
 // ChatTiming 单次上游 chat 调用的分段耗时。
 type ChatTiming struct {
@@ -23,7 +33,192 @@ type ChatTiming struct {
 	// Effort 本次实际生效的思考档位（客户端携带过 reasoning_effort 才有值；未携带/未知
 	// 模型/未知档位 → 空）。改写可能把它换成模型支持的最近档，行里显示的就是生效值。
 	Effort string
+	// Observe only: raw HTTP result and reported model metadata, never response text.
+	Status      int  // 0: transport failure before headers
+	FrameError  bool // HTTP 200 with a business error frame
+	Finish      string
+	TotalTokens *int64
+	Credit      *float64
 }
 
 // Total 返回已测量的分段合计（未测量的段为零值，不计入）。
 func (t ChatTiming) Total() time.Duration { return t.Prep + t.Do }
+
+func (c *Client) dispatchChat(req *http.Request, a *auth.Auth, behavior *ChatBehavior, timing ChatTiming) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if behavior == nil {
+		return c.do(req, a, true)
+	}
+	return c.doWithTransport(req, a, true, func(base http.RoundTripper) http.RoundTripper {
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		return &chatTransport{base: base, observe: behavior.Observe, timing: timing}
+	})
+}
+
+type chatTransport struct {
+	base    http.RoundTripper
+	timing  ChatTiming
+	observe func(ChatTiming)
+}
+
+func (tr *chatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := tr.base.RoundTrip(req)
+	// Suppress Location before net/http parses it or replays the POST, even
+	// for malformed targets. ChatStreamContext rejects the original 3xx.
+	if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Header = resp.Header.Clone()
+		resp.Header.Del("Location")
+	}
+	if tr.observe == nil {
+		return resp, err
+	}
+	v := tr.timing
+	v.Do = max(time.Since(start), time.Nanosecond)
+	if err != nil || resp == nil {
+		tr.observe(v)
+		return resp, err
+	}
+	v.Status = resp.StatusCode
+	if resp.Body == nil {
+		tr.observe(v)
+	} else {
+		resp.Body = &attemptBody{ReadCloser: resp.Body, timing: v, observe: tr.observe}
+	}
+	return resp, err
+}
+
+// Observe below the idle monitor so its bounded tail drain also sees usage.
+type attemptBody struct {
+	io.ReadCloser
+	mu        sync.Mutex
+	timing    ChatTiming
+	observe   func(ChatTiming)
+	line      []byte
+	skip      bool
+	done      bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (b *attemptBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.mu.Lock()
+	if b.observe != nil {
+		b.consume(p[:n])
+		if err != nil {
+			b.endLine()
+		}
+	}
+	b.mu.Unlock()
+	if err != nil && err != io.EOF {
+		b.report()
+	}
+	return n, err
+}
+
+func (b *attemptBody) Close() error {
+	b.closeOnce.Do(func() {
+		b.closeErr = b.ReadCloser.Close()
+		b.report()
+	})
+	return b.closeErr
+}
+
+func (b *attemptBody) report() {
+	b.mu.Lock()
+	if b.observe != nil && len(b.line) != 0 {
+		b.endLine()
+	}
+	fn, v := b.observe, b.timing
+	b.observe = nil
+	b.line = nil
+	b.mu.Unlock()
+	if fn != nil {
+		fn(v)
+	}
+}
+
+const maxAttemptLine = 1 << 20
+
+func (b *attemptBody) consume(p []byte) {
+	for !b.done && len(p) > 0 {
+		line, rest, complete := bytes.Cut(p, []byte{'\n'})
+		if len(line)+len(b.line) > maxAttemptLine {
+			b.skip = true
+		}
+		if !b.skip {
+			b.line = append(b.line, line...)
+		}
+		if complete {
+			b.endLine()
+		}
+		p = rest
+	}
+}
+
+func (b *attemptBody) endLine() {
+	line := bytes.TrimSpace(b.line)
+	b.line = b.line[:0]
+	if b.skip {
+		b.skip = false
+		return
+	}
+	data, ok := bytes.CutPrefix(line, []byte("data:"))
+	if !ok {
+		data = line
+	}
+	if ok && bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+		b.done = true
+		return
+	}
+	checkError := b.timing.Status == http.StatusOK && (bytes.Contains(data, []byte(`"error"`)) || bytes.Contains(data, []byte(`"code"`)))
+	if !checkError && !bytes.Contains(data, []byte(`"usage"`)) && !bytes.Contains(data, []byte(`"finish_reason"`)) {
+		return
+	}
+	for _, part := range SplitConcatenatedJSON(string(data)) {
+		if checkError {
+			var obj map[string]any
+			if json.Unmarshal([]byte(part), &obj) == nil && streamFrameError(obj) != nil {
+				b.timing.FrameError = true
+			}
+		}
+		var frame struct {
+			Choices []struct {
+				Finish string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage struct {
+				Total      *int64   `json:"total_tokens"`
+				Prompt     *int64   `json:"prompt_tokens"`
+				Completion *int64   `json:"completion_tokens"`
+				Credit     *float64 `json:"credit"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal([]byte(part), &frame) != nil {
+			continue
+		}
+		if len(frame.Choices) > 0 && frame.Choices[0].Finish != "" {
+			b.timing.Finish = frame.Choices[0].Finish
+		}
+		u := frame.Usage
+		if u.Total != nil && *u.Total >= 0 {
+			b.timing.TotalTokens = u.Total
+		} else if u.Total == nil && u.Prompt != nil && u.Completion != nil && *u.Prompt >= 0 && *u.Completion >= 0 && *u.Prompt <= math.MaxInt64-*u.Completion {
+			total := *u.Prompt + *u.Completion
+			b.timing.TotalTokens = &total
+		}
+		if u.Credit != nil {
+			b.timing.Credit = u.Credit
+		}
+	}
+}

@@ -63,14 +63,14 @@ type harnessMetadataAgnt struct {
 // cliVersion 为出站 UA 的 CLI/ 段版本（空串时回落 defaultCliVersionCN）；
 // convKey 为会话键（cacheKeySource，决定 contextWindowId 的稳定性）；
 // convReqID 为会话轮级 ID（无会话键时的兜底种子）。
-func injectClientExtras(obj map[string]any, cliVersion, convKey, convReqID string) {
+func injectClientExtras(obj map[string]any, cliVersion, convKey, convReqID string, allowSummary bool) {
 	if obj == nil {
 		return
 	}
 	if _, has := obj["cache_retention"]; !has {
 		obj["cache_retention"] = defaultCacheRetention
 	}
-	if _, has := obj["reasoning_summary"]; !has && reasoningRequested(obj) {
+	if _, has := obj["reasoning_summary"]; allowSummary && !has && reasoningRequested(obj) {
 		obj["reasoning_summary"] = "auto"
 	}
 	if _, has := obj["extra_vars"]; !has {

@@ -154,19 +154,18 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	delete(obj, "store")
 	delete(obj, "prompt_cache_retention")
 	obj["stream"] = true
-	// max_completion_tokens → max_tokens 翻译（吸收上游 PR #116，Closes #117）：
-	// OpenAI 规范里 max_tokens 已 deprecated、max_completion_tokens 是新字段；
-	// DeepSeek Harness 等新客户端只发别名。WorkBuddy 上游（CN /v2 与 global
-	// /console 同源）只认 max_tokens——别名透传会被上游忽略后回落默认输出上限
-	// （实测 32000），长流任务被截。
-	translateMaxCompletionTokens(obj)
-	// GPT 系过小的 max_tokens 抬到上游下限（吸收上游 fd3e142）：
-	// Claude Code 切模型时发的探针 max_tokens 极小，上游 GPT 系对 <16 一律
-	// 400 code=11133，全号轮转同样被拒 → 客户端永远切不过去。
-	clampGPTMinMaxTokens(obj)
-	// 目录动态值补默认输出上限（同 PR #116 的另一个缺口：多数客户端连别名都
-	// 不发——Codex 实测不带任何限额字段，被上游默认 32000 截断）。
-	injectCatalogMaxTokens(obj, maxOut)
+	modelName, _ := obj["model"].(string)
+	thinking := behavior == nil || behavior.Policy.Allows(livecfg.Thinking)
+	budget := behavior == nil || behavior.Policy.Allows(livecfg.Budget)
+	if behavior == nil {
+		translateMaxCompletionTokens(obj)
+	} else if !mapChatBudget(obj, modelName, maxOut[modelName], budget) {
+		return nil, "", "", ErrLossyConversion
+	}
+	if budget {
+		clampGPTMinMaxTokens(obj)
+		injectCatalogMaxTokens(obj, maxOut)
+	}
 	// stream_options 仅当 body 未显式带时补 {include_usage: true}（D7）：
 	// 官方 CLI 流式必发该字段，上游据此在末帧返回 usage 用量；显式带则不覆盖。
 	if _, has := obj["stream_options"]; !has {
@@ -201,33 +200,22 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 		// 否则 repack 单独生效的结果会被原 slice 覆盖丢失。
 		obj["messages"] = msgs
 	}
-	// DeepSeek 思维链开关（见 thinking.go）：注入 thinking.type=enabled + 缺档补默认档。
-	// requested 必须在 injectThinking 之前抓：它要回答的是「客户端发了什么」，
-	// 而 injectThinking 会给缺档的请求补默认档——补完之后两者就再也分不开了
-	// （issue #43：客户端设 max、日志显示 high，读者无法判断是「没收到 max」
-	// 还是「收到了但降级」，这一列必须能自证）。
 	requested := requestedEffort(obj)
-	modelName, _ := obj["model"].(string)
-	// 网关思考档位策略（见 effort_policy.go）同样先于 injectThinking：
-	// override_scope=all 要把客户端的 off/disabled 改写成「开启 + 目标档」，
-	// 晚一步就会被 injectThinking 写成 thinking.type=disabled 并删掉档位。
-	// client_priority=true 时这里只在「客户端没发档位」时补默认档。
-	policyEffort := applyEffortPolicy(obj, modelName, efforts[modelName], policy, realm)
-	// DeepSeek 思维链开关（见 thinking.go）：注入 thinking.type=enabled + 缺档补默认档。
-	// 先于 normalizeReasoningEffort 执行：补入的默认档也要走既有降级管线，
-	// 模型不支持默认档时自动落到 ≤ 默认档的最高支持档（不出站不合规档位）。
-	injectThinking(obj, lookupDefaultEffort(defaultEfforts, modelName))
-	effort := normalizeReasoningEffort(obj, efforts, defaultEfforts)
-	if policyEffort != "" {
-		// 网关写入的目标档已是「解析到支持列表」的结果；降级管线不会再改它，
-		// 但 effective 以实际写入值为准（off/disabled 被改写的场景 normalize
-		// 也可能返回空）。
-		effort = policyEffort
+	effort := requested
+	if thinking {
+		// Apply overrides before injectThinking consumes an explicit off value.
+		policyEffort := applyEffortPolicy(obj, modelName, efforts[modelName], policy, realm)
+		injectThinking(obj, lookupDefaultEffort(defaultEfforts, modelName))
+		effort = normalizeReasoningEffort(obj, efforts, defaultEfforts)
+		if policyEffort != "" {
+			effort = policyEffort
+		}
+	} else if supported := efforts[modelName]; len(supported) > 0 && requested != "" && !isOffEffort(requested) && !containsEffort(supported, requested) {
+		return nil, requested, "", ErrLossyConversion
 	}
-	// 输出预算下限（见 output_budget.go）：客户端既要高档位思考、又把 max_tokens
-	// 给得比「这一档的思考都装不下」还小的时候，抬到该档的下限。抬的是上限不是
-	// 目标长度——模型写完了照样停，只是不再被思考挤掉正文。
-	ensureMinOutputBudget(obj, effort, maxOut)
+	if budget {
+		ensureMinOutputBudget(obj, effort, maxOut)
+	}
 	// DeepSeek 多轮一致性：assistant 消息带 reasoning 痕迹时回填 reasoning_content
 	// （requiresReasoningContentOnAssistantMessages，见 thinking.go）。
 	backfillReasoningContent(obj)
@@ -263,7 +251,7 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	// 客户端形态字段（cache_retention / reasoning_summary / extra_vars）：
 	// 放在 effort 归一与 thinking 注入之后（reasoning_summary 的判据要看最终档位），
 	// 与序列化共用同一次 map（见 payload_extras.go）。
-	injectClientExtras(obj, cliVersion, cacheConversation, convReqID)
+	injectClientExtras(obj, cliVersion, cacheConversation, convReqID, thinking)
 	// 出站双向脱敏（issue #378）：messages 里的敏感值换成占位符（回复侧再由
 	// StreamHint / Aggregate 换回原值）；未开启时零改写。
 	maskOutboundMessages(obj)

@@ -22,6 +22,7 @@
 //   - 这里在**出站前**兜住（最彻底，客户端根本看不到截断）；
 //   - starved.go 兜「额度仍被吃光、正文 0B」的残留形态（关思考重发一次）；
 //   - continue.go 兜「共用额度、思考占大头但已写出正文」的残留形态（关思考续写）。
+//
 // 三者按「越早越省」排列，后者只是前者的保险。
 package upstream
 
@@ -102,6 +103,9 @@ func EnsureMinBudget(obj map[string]any, floor int64) bool {
 	if !ok || v <= 0 || v < minOutputBudgetProbe || v >= floor {
 		return false
 	}
+	// Retries start from the original body, which may use a budget alias.
+	delete(obj, "max_completion_tokens")
+	delete(obj, "max_output_tokens")
 	obj["max_tokens"] = floor
 	return true
 }
@@ -132,6 +136,32 @@ func ensureMinOutputBudget(obj map[string]any, effort string, maxOut map[string]
 	obj["max_tokens"] = floor
 	log.Printf("INFO: [budget] max_tokens %d -> %d（effort=%s 的输出预算下限：低于它时思考会先吃掉一半以上，正文被截断在句子中间；抬的是上限不是目标长度）",
 		v, floor, effort)
+}
+
+// The wire accepts only max_tokens. Never pick a winner between conflicting limits.
+func mapChatBudget(obj map[string]any, model string, cap int64, allowRaise bool) bool {
+	var limit int64
+	for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		raw, present := obj[key]
+		if !present || raw == nil {
+			continue
+		}
+		n, ok := raw.(float64)
+		if !ok || n <= 0 || n > 1<<53-1 || n != float64(int64(n)) || (limit != 0 && limit != int64(n)) {
+			return false
+		}
+		limit = int64(n)
+	}
+	if limit == 0 {
+		return true
+	}
+	if (cap > 0 && limit > cap) || (!allowRaise && limit < gptMinMaxTokens && strings.Contains(strings.ToLower(model), "gpt-")) {
+		return false
+	}
+	delete(obj, "max_completion_tokens")
+	delete(obj, "max_output_tokens")
+	obj["max_tokens"] = limit
+	return true
 }
 
 // explicitOutputBudget 读客户端显式给的输出额度（三个别名，translateMaxCompletionTokens

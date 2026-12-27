@@ -91,7 +91,7 @@
 | D6 | DONE | D1,D3 | messages | S/messages：服务端工具入口、选择限制和回程块 | `disable_parallel_tool_use` 不丢，`tool_use_id` 对应，`max_tokens`/`tool_use`/`refusal` 及 SSE 收尾正确。S | 4c19bbb;D6 四组与 S 两次通过;主审通过 |
 | D7 | DONE | G3 | reader | S/continue、toolonly、narration、browser_complete：增强模式也必须尊重结构化工具禁令 | `none` 加工具历史、短答与 20k 用量不触发催促；不以文本推断授权，不能扩张客户端工具权限。S | a55dd50;ReaderTool 13 项及 S 两次通过;主审通过 |
 | D8 | DONE | D1,D2,D7 | handler | S/handler、U/sse、truncation：统一三条回程对上游原生工具批次的显式禁令、点名、并发约束，防误交付；本项专属测试与 continue_test 中断流断言 | 上游违背 none、点名或禁并行时无可执行片段，正常原生调用仍交付；三路径一致。S U | 50a6920+86fd6b8;NativeReturn 45 项、Legacy/Choice/Flush、S U 两次通过;主审通过 |
-| G4 | TODO | D5,D6,D8 | main | 主代理：串联托管入口和出站工具约束；核验路由、权限、预算均先于副作用 | 增强授权缺一即失效；外部结果内含指令仍是数据；混合工具及不支持组合明确失败，无重复执行。S U | - |
+| G4 | DONE | D5,D6,D8 | main | 主代理：串联托管入口和出站工具约束；核验路由、权限、预算均先于副作用 | 增强授权缺一即失效；外部结果内含指令仍是数据；混合工具及不支持组合明确失败，无重复执行。S U | a3af61a;117 项、S U 两次、定向 race 77 项;独立返工复核与主审通过 |
 | E1 | TODO | G4 | handler | S/handler、advisory、backoff：核对传输、上游错误、首帧否决、空流的重试资格与上限 | 确认未接受才安全重试；已发请求超时、部分输出、断流、取消、内容拒绝不盲重放；租约不泄漏。S | - |
 | E2 | TODO | G4 | listing | S/listing、codexmodels、modelsdev_shape、realmroute：按 A3 能力生成目录及候选判定 | 工具、视觉、并行、结构化、推理等硬约束不因切换域/别名而丢失；未知不充当可用备选。S | - |
 | E3 | TODO | G4 | client | U/client、timing：在真实模型出站边界记录每次调用的来源、时延、结果与原始终态 | 请求构造失败不计已发送，传输失败不计已生成；并发、超时和取消不串号或双计。U | - |
@@ -194,3 +194,4 @@ go build ./...
 - D6 / e7c02d1 → 4c19bbb / D6 四组、Messages/Anthropic、S 独立与集成 aec29a0 通过。复核 none、并行禁令、版本、真实调用 ID、迟到错误与参数精度；工具块待终态确认后交付。
 - D5 / e7c02d1 → b842fde + c1a3a92 / 只读预审及主审退回：工具回执需匹配类型、名称、命名空间，仅思考截断续链需保留真实 assistant，max_uses 上限对齐。D5 八组、Hosted、Responses 与 S 返工及集成 c2bb959 通过；并行回程在 D8 统一校验。
 - D8 / 1d4b229 → 50a6920 + 86fd6b8 / 静态预审、主审退回：旧式调用绕过 none、跨 choice 工具拼接。新增 Legacy 和 Choice 先红后绿，NativeReturn 45 项、Flush、S U 独立与集成 8e63a69 通过。流式仅延后工具批次，正文、推理继续增量输出。
+- G4 / b21e1fa → a3af61a / 托管请求错误、每跳完整 JSON 与回执尺寸、终答直交、会话及提示词、出图准入、配额租约、精度与推理检查返工。二次退回补足最低搜索回执、迟到 SSE 错误、混合拒绝和冲突终态。独立复核通过，定向 117 项及 S U 合入前后通过，定向 race 77 项通过（排除 fallback）。独立 overlay 12/13，6004 后仍可能切至不支持工具的 b，E2/E5 必须复验；各探测段计量 E3/E4/E6/G5 接线。

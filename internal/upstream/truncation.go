@@ -23,25 +23,38 @@ func isTruncatedArguments(raw string) bool {
 	if trimmed == "" {
 		return false
 	}
-	var v any
-	return json.Unmarshal([]byte(trimmed), &v) != nil
+	return !json.Valid([]byte(trimmed))
 }
 
-// dropTruncatedToolCalls 过滤出 arguments 完整的 tool_call（返回新 slice）。
-// 只依据 isTruncatedArguments 判定，不改动任何保留的调用（正例零改动）。
-func dropTruncatedToolCalls(calls []map[string]any) []map[string]any {
-	kept := make([]map[string]any, 0, len(calls))
+func completeArguments(calls []map[string]any) bool {
 	for _, call := range calls {
 		fn, _ := call["function"].(map[string]any)
-		if fn == nil {
-			kept = append(kept, call)
-			continue
-		}
 		args, _ := fn["arguments"].(string)
 		if isTruncatedArguments(args) {
-			continue
+			return false
 		}
-		kept = append(kept, call)
 	}
-	return kept
+	return true
+}
+
+// Track arguments only until the terminal; ordinary text streams allocate nothing.
+type toolFragments map[int]*strings.Builder
+
+func (f toolFragments) add(tc map[string]any) {
+	idx, _ := tc["index"].(float64)
+	fn, _ := tc["function"].(map[string]any)
+	args, _ := fn["arguments"].(string)
+	if f[int(idx)] == nil {
+		f[int(idx)] = new(strings.Builder)
+	}
+	f[int(idx)].WriteString(args)
+}
+
+func (f toolFragments) incomplete() bool {
+	for _, args := range f {
+		if isTruncatedArguments(args.String()) {
+			return true
+		}
+	}
+	return false
 }

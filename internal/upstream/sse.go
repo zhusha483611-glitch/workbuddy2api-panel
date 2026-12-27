@@ -319,8 +319,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 	// 此时 finishReason 还是初始默认值 "stop"——直接下发等于告诉客户端「模型正常
 	// 说完了」，而半截正文/残缺 tool_calls 会被当完整结果。同一判据（!sawDone）下方
 	// 处理 tool_calls 时早已在用，这里只是让它同时出现在客户端可见的 finish_reason 上。
-	// 已收到任一正常收尾信号（sawFinish 或 sawDone）则一律不动。
-	if !sawDone && !sawFinish {
+	// 正文可由 DONE 独立收尾；工具批次必须有显式终态，迟到的错误不能算正常结束。
+	interrupted := frameErr != nil || (!sawFinish && (!sawDone || len(toolOrder) != 0))
+	if interrupted {
 		finishReason = TruncationFinishReason
 	}
 	if id == "" {
@@ -342,16 +343,13 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		for _, idx := range toolOrder {
 			calls = append(calls, toolCalls[idx])
 		}
-		// P1b：流被截断时 tool_call 的 arguments 是残缺 JSON（解析失败），不把脏参数
-		// 交给客户端——残留分片会被客户端解析成非法 JSON 卡死会话。截断的两个来源：
-		//   - finish_reason=="length"（模型因 max_tokens 提前中止）；
-		//   - 上游连接中断（EOF 收尾但未发 data: [DONE]，sawDone=false）。
-		// 完整参数原样保留（正例零改动）；空参数（无参工具）不是截断，同样保留。
-		// 此前只认 finish_reason=="length"，EOF 截断的 tool_calls 残缺参数被原样下发。
-		if finishReason == "length" || !sawDone {
-			calls = dropTruncatedToolCalls(calls)
-		}
-		if len(calls) > 0 {
+		// A valid JSON prefix is not proof of a completed tool turn. Do not dispatch
+		// part of a parallel batch after an error or a malformed final fragment.
+		if interrupted || !completeArguments(calls) {
+			if finishReason != "content_filter" {
+				finishReason = TruncationFinishReason
+			}
+		} else if len(calls) > 0 {
 			message["tool_calls"] = calls
 		}
 	}
@@ -637,7 +635,7 @@ func EmptyCompletion(resp map[string]any) bool {
 	if s, _ := msg["reasoning_content"].(string); strings.TrimSpace(s) != "" {
 		return false
 	}
-	if tcs, _ := msg["tool_calls"].([]any); len(tcs) > 0 {
+	if len(aggregateCalls(msg)) > 0 {
 		return false
 	}
 	fr, _ := c["finish_reason"].(string)
@@ -749,9 +747,15 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 // StreamOption StreamHint 的可选行为开关。
 type StreamOption func(*streamOptions)
 
+// WithToolValidation prevents a malformed argument stream from ending as executable.
+func WithToolValidation() StreamOption {
+	return func(o *streamOptions) { o.validateTools = true }
+}
+
 type streamOptions struct {
-	markup    *MarkupRepair
-	echoModel string
+	validateTools bool
+	markup        *MarkupRepair
+	echoModel     string
 	// clientGone 客户端是否已经断开（handler 传 r.Context().Err()!=nil）。
 	// 只用于「日志归因」：客户端自己走了，上游只是被动跟随，那条「上游未给终态」
 	// 的 WARN 就不该记（线上实测过一次 pkill 客户端就刷出一条 WARN，进「错误汇总」
@@ -792,6 +796,21 @@ func setSSEHeaders(h http.Header) {
 	h.Set("Cache-Control", "no-cache")
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
+}
+
+// Aggregate builds []map; decoded/markup responses use []any. Both must reach SSE.
+func aggregateCalls(msg map[string]any) []any {
+	switch calls := msg["tool_calls"].(type) {
+	case []any:
+		return calls
+	case []map[string]any:
+		out := make([]any, len(calls))
+		for i := range calls {
+			out[i] = calls[i]
+		}
+		return out
+	}
+	return nil
 }
 
 // SynthesizeStream 把一条聚合后的 chat.completion 展开成 OpenAI 兼容 SSE。
@@ -861,7 +880,7 @@ func SynthesizeStream(w http.ResponseWriter, resp map[string]any, opts ...Stream
 			return err
 		}
 	}
-	if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+	if tcs := aggregateCalls(msg); len(tcs) > 0 {
 		// 聚合体的 tool_calls 已带 index/id/type/function.name/function.arguments，
 		// 一次性整条下发；客户端按 index 归并，与真流分片等价。
 		if err := write(base(map[string]any{"tool_calls": tcs}, nil)); err != nil {
@@ -944,6 +963,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
 	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
 	toolCallSeen := map[string]bool{}
+	fragments := toolFragments{}
 
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
 	// （issue #35：同一条 SSE 消息所有帧共用一个真实 id，后台按 id 归并；此前中间帧
@@ -1010,6 +1030,19 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				c, _ := ci.(map[string]any)
 				if c == nil {
 					continue
+				}
+				if o.validateTools {
+					d, _ := c["delta"].(map[string]any)
+					calls, _ := d["tool_calls"].([]any)
+					for _, v := range calls {
+						if tc, ok := v.(map[string]any); ok {
+							fragments.add(tc)
+						}
+					}
+					if fr, _ := c["finish_reason"].(string); fr != "" && fr != "length" && fr != "content_filter" && fragments.incomplete() {
+						errorSent = true
+						return writeSSE(StreamInterruptedPayload)
+					}
 				}
 				// 终态记账：任何带非空 finish_reason 的帧都算「客户端已收到终态」
 				// （含 continue 层回放的 length 截断终态——它同样经此处透传）。
@@ -1375,7 +1408,7 @@ readLoop:
 	// 客户端误判成「输出额度用尽」直接收尾。
 	// 只在本层一个终态都没发过时补（否则两个终态，后一个会洗掉前一个）；
 	// 已写出 error 帧同样算终态。
-	if !upstreamDone && !finishSeen && !toolFinishSent && !errorSent && validFrames > 0 {
+	if (!upstreamDone || len(fragments) != 0) && !finishSeen && !toolFinishSent && !errorSent && validFrames > 0 {
 		// 客户端自己断开时上游只是被动跟随断连，这条不是上游故障——记 WARN 会把
 		// 真正的中断盖掉（错误汇总按类别聚合，噪音会挤掉信噪比）。归因交给 handler
 		// 的 interrupted 观测（499），这里只在客户端还在等时才告警。

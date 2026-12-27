@@ -61,10 +61,11 @@ func NewToolValidation(names map[string]bool, choice any, single, hosted bool) *
 // Keep only tool data. Index wins, then id, then the most recent call for
 // unindexed argument continuations. Never let a later fragment change identity.
 type toolBatch struct {
-	calls      map[int]*toolCallParts
-	ids        map[string]int
-	next, last int
-	invalid    bool
+	calls       map[int]*toolCallParts
+	ids         map[string]int
+	next, last  int
+	invalid     bool
+	mixedChoice bool // Only veto tools, never ordinary text.
 }
 
 type toolCallParts struct {
@@ -74,12 +75,32 @@ type toolCallParts struct {
 
 func (b *toolBatch) seen() bool { return b.invalid || len(b.calls) > 0 }
 
-func (b *toolBatch) collect(c map[string]any, finished bool) {
+func hasLegacyCall(raw any) bool {
+	fc, ok := raw.(map[string]any)
+	if !ok {
+		return raw != nil && raw != ""
+	}
+	return (fc["name"] != nil && fc["name"] != "") || (fc["arguments"] != nil && fc["arguments"] != "")
+}
+
+func (b *toolBatch) collect(c map[string]any, finished bool, choiceCount int, validate bool) {
+	if validate {
+		if idx, present := c["index"]; choiceCount != 1 || present && idx != float64(0) && idx != 0 {
+			b.mixedChoice = true
+		}
+		if c["finish_reason"] == "function_call" {
+			b.invalid = true
+		}
+	}
 	if fr, _ := c["finish_reason"].(string); finished && fr != "" && b.seen() {
 		b.invalid = true
 	}
 	for _, key := range []string{"delta", "message"} {
 		d, _ := c[key].(map[string]any)
+		if validate && hasLegacyCall(d["function_call"]) {
+			delete(d, "function_call")
+			b.invalid = true
+		}
 		raw := d["tool_calls"]
 		if raw == nil {
 			continue
@@ -161,7 +182,7 @@ func (b *toolBatch) add(tc map[string]any) bool {
 }
 
 func (b *toolBatch) complete(v *ToolValidation, finish string) []map[string]any {
-	valid := !b.invalid && (finish == "tool_calls" || finish == "stop")
+	valid := !b.invalid && !b.mixedChoice && (finish == "tool_calls" || finish == "stop")
 	indices := make([]int, 0, len(b.calls))
 	for idx := range b.calls {
 		indices = append(indices, idx)

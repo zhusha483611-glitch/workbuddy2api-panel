@@ -215,7 +215,7 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 									repair = nil
 								}
 							}
-							batch.collect(c, sawFinish)
+							batch.collect(c, sawFinish, len(ch), v != nil)
 							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
 								finishReason = fr
 								sawFinish = true
@@ -286,7 +286,7 @@ func (v *ToolValidation) Aggregate(r io.Reader, repair *MarkupRepair) (map[strin
 	if batch.seen() {
 		if calls := batch.complete(v, finishReason); calls != nil {
 			message["tool_calls"] = calls
-		} else if finishReason == "stop" || finishReason == "tool_calls" {
+		} else if finishReason == "stop" || finishReason == "tool_calls" || v != nil && finishReason == "function_call" {
 			finishReason = TruncationFinishReason
 		}
 	}
@@ -936,7 +936,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 					continue
 				}
 				if o.validateTools != nil {
-					batch.collect(c, finishSeen || terminal != nil)
+					batch.collect(c, finishSeen || terminal != nil, len(chs), true)
 					// Hold only the call batch and its terminal: a late error can still veto it.
 					if fr, _ := c["finish_reason"].(string); fr != "" && batch.seen() {
 						toolFinish = fr
@@ -1284,7 +1284,7 @@ readLoop:
 	}
 	if terminal != nil && !errorSent {
 		calls := batch.complete(o.validateTools, toolFinish)
-		if calls == nil && (toolFinish == "stop" || toolFinish == "tool_calls") {
+		if calls == nil && (toolFinish == "stop" || toolFinish == "tool_calls" || toolFinish == "function_call") {
 			errorSent = true
 			if err := writeSSE(StreamInterruptedPayload); err != nil {
 				return err

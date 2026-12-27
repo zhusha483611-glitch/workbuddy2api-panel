@@ -2008,11 +2008,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			hdrFired.Store(true)
 			cancel()
 		})
-		var observe func(ChatTiming)
-		if meta.Behavior != nil {
-			observe = meta.Behavior.Observe
-		}
-		resp, err := c.dispatchChat(req, a, observe, ChatTiming{Prep: prep, RequestedEffort: requested, Effort: effort})
+		resp, err := c.dispatchChat(req, a, meta.Behavior, ChatTiming{Prep: prep, RequestedEffort: requested, Effort: effort})
 		// 先停表再判：Do 返回与 Stop 之间定时器可能刚好触发，此时 body 已被 cancel，
 		// 即使拿到了「成功」响应也不能交给下游（会得到一条立即断掉的流）。
 		if !hdrTimer.Stop() && hdrFired.Load() {
@@ -2039,6 +2035,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// 不够，主动清池才断根。
 			roundTripCloseIdle(c.chatHTTP().Transport)
 			return nil, 0, nil, err
+		}
+		if meta.Behavior != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			resp.Body.Close()
+			cancel()
+			msg := fmt.Sprintf("upstream chat redirect rejected (HTTP %d)", resp.StatusCode)
+			return nil, http.StatusBadGateway, []byte(msg), &Error{Kind: ErrServer, Status: http.StatusBadGateway, Msg: msg}
 		}
 		if resp.StatusCode >= 400 {
 			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

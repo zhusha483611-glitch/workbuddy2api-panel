@@ -16,9 +16,7 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/http/httptrace"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -36,7 +34,8 @@ type ChatTiming struct {
 	// 模型/未知档位 → 空）。改写可能把它换成模型支持的最近档，行里显示的就是生效值。
 	Effort string
 	// Observe only: raw HTTP result and reported model metadata, never response text.
-	Status      int // 0: transport failure before headers
+	Status      int  // 0: transport failure before headers
+	FrameError  bool // HTTP 200 with a business error frame
 	Finish      string
 	TotalTokens *int64
 	Credit      *float64
@@ -45,69 +44,28 @@ type ChatTiming struct {
 // Total 返回已测量的分段合计（未测量的段为零值，不计入）。
 func (t ChatTiming) Total() time.Duration { return t.Prep + t.Do }
 
-// dispatchChat keeps the account route in do. Select the credential transport
-// before wrapping it, and never mutate the shared client or its redirect policy.
-func (c *Client) dispatchChat(req *http.Request, a *auth.Auth, observe func(ChatTiming), timing ChatTiming) (*http.Response, error) {
+func (c *Client) dispatchChat(req *http.Request, a *auth.Auth, behavior *ChatBehavior, timing ChatTiming) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
-	if observe == nil && c.BeforeDispatch == nil {
+	if behavior == nil {
 		return c.do(req, a, true)
 	}
-	if c.BeforeDispatch != nil {
-		c.BeforeDispatch(req.Context(), a.UID)
-	}
-	if err := req.Context().Err(); err != nil {
-		return nil, err
-	}
-	client := *c.clientFor(c.chatHTTP(), a)
-	exit := Client{ChatHTTP: &client, ProxyPool: c.ProxyPool}
-	if observe == nil {
-		return exit.do(req, a, true)
-	}
-	tr := &chatTransport{base: client.Transport, observe: observe, timing: timing}
-	if tr.base == nil {
-		tr.base = http.DefaultTransport
-	}
-	client.Transport = tr
-	if c.ProxyPool == nil {
-		return exit.do(req, a, true)
-	}
-	// A bound proxy replaces client.Transport. GetConn distinguishes its actual
-	// connection attempt from local routing failures. Direct routes still use tr.
-	var connected atomic.Pointer[time.Time]
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{GetConn: func(string) {
-		start := time.Now()
-		connected.CompareAndSwap(nil, &start)
-	}}))
-	resp, err := exit.do(req, a, true)
-	if start := connected.Load(); !tr.used && start != nil {
-		// net/http retains closed redirect responses on the final request.
-		// Only the aggregate header latency is available through ProxyPool.Do.
-		var redirects []int
-		for r := resp; r != nil && r.Request != nil && r.Request.Response != nil; r = r.Request.Response {
-			redirects = append(redirects, r.Request.Response.StatusCode)
+	return c.doWithTransport(req, a, true, func(base http.RoundTripper) http.RoundTripper {
+		if base == nil {
+			base = http.DefaultTransport
 		}
-		for i := len(redirects) - 1; i >= 0; i-- {
-			v := tr.timing
-			v.Status = redirects[i]
-			observe(v)
-			tr.timing.Prep = 0
-		}
-		tr.record(resp, err, *start)
-	}
-	return resp, err
+		return &chatTransport{base: base, observe: behavior.Observe, timing: timing}
+	})
 }
 
 type chatTransport struct {
 	base    http.RoundTripper
 	timing  ChatTiming
 	observe func(ChatTiming)
-	used    bool
 }
 
 func (tr *chatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	tr.used = true
 	if err := req.Context().Err(); err != nil {
 		if req.Body != nil {
 			req.Body.Close()
@@ -116,24 +74,28 @@ func (tr *chatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	start := time.Now()
 	resp, err := tr.base.RoundTrip(req)
-	tr.record(resp, err, start)
-	return resp, err
-}
-
-func (tr *chatTransport) record(resp *http.Response, err error, start time.Time) {
+	// Suppress Location before net/http parses it or replays the POST, even
+	// for malformed targets. ChatStreamContext rejects the original 3xx.
+	if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Header = resp.Header.Clone()
+		resp.Header.Del("Location")
+	}
+	if tr.observe == nil {
+		return resp, err
+	}
 	v := tr.timing
-	tr.timing.Prep = 0 // Redirects reuse the prepared request.
 	v.Do = max(time.Since(start), time.Nanosecond)
 	if err != nil || resp == nil {
 		tr.observe(v)
-		return
+		return resp, err
 	}
 	v.Status = resp.StatusCode
 	if resp.Body == nil {
 		tr.observe(v)
-		return
+	} else {
+		resp.Body = &attemptBody{ReadCloser: resp.Body, timing: v, observe: tr.observe}
 	}
-	resp.Body = &attemptBody{ReadCloser: resp.Body, timing: v, observe: tr.observe}
+	return resp, err
 }
 
 // Observe below the idle monitor so its bounded tail drain also sees usage.
@@ -144,6 +106,7 @@ type attemptBody struct {
 	observe   func(ChatTiming)
 	line      []byte
 	skip      bool
+	done      bool
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -189,7 +152,7 @@ func (b *attemptBody) report() {
 const maxAttemptLine = 1 << 20
 
 func (b *attemptBody) consume(p []byte) {
-	for len(p) > 0 {
+	for !b.done && len(p) > 0 {
 		line, rest, complete := bytes.Cut(p, []byte{'\n'})
 		if len(line)+len(b.line) > maxAttemptLine {
 			b.skip = true
@@ -215,10 +178,21 @@ func (b *attemptBody) endLine() {
 	if !ok {
 		data = line
 	}
-	if !bytes.Contains(data, []byte(`"usage"`)) && !bytes.Contains(data, []byte(`"finish_reason"`)) {
+	if ok && bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+		b.done = true
+		return
+	}
+	checkError := b.timing.Status == http.StatusOK && (bytes.Contains(data, []byte(`"error"`)) || bytes.Contains(data, []byte(`"code"`)))
+	if !checkError && !bytes.Contains(data, []byte(`"usage"`)) && !bytes.Contains(data, []byte(`"finish_reason"`)) {
 		return
 	}
 	for _, part := range SplitConcatenatedJSON(string(data)) {
+		if checkError {
+			var obj map[string]any
+			if json.Unmarshal([]byte(part), &obj) == nil && streamFrameError(obj) != nil {
+				b.timing.FrameError = true
+			}
+		}
 		var frame struct {
 			Choices []struct {
 				Finish string `json:"finish_reason"`

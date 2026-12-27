@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
-	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
 // 客户端先断开时不得报成「疑似上游断流」，也不得再发一次注定失败的续写。
@@ -67,7 +66,7 @@ func TestContinueClientGoneOnlyByClientContext(t *testing.T) {
 				cancel()
 			}
 			rc := &cutThenErr{r: strings.NewReader(cut), err: context.Canceled}
-			r := newContinueReader(ctx, up, acct, []byte(body), "1.2.3.4", upstream.ChatMeta{}, rc)
+			r := newContinueReader(ctx, up, acct, []byte(body), "1.2.3.4", continuationMeta(), rc)
 			out, _ := io.ReadAll(r)
 			if len(*reqs) != tc.wantRetries {
 				t.Fatalf("续写请求 %d 次，want %d", len(*reqs), tc.wantRetries)

@@ -1,4 +1,4 @@
-// continue.go 截断自动续写：同一账号同一模型，把多段上游流拼成一条客户端可见的连续 SSE。
+// continue.go 负责单段 SSE 收尾；只有显式授权的增强能力可以开启后续生成。
 //
 // 背景：上游对单次响应有硬上限（实测 cn:deepseek-v4.1-flash = 32000 输出 token，
 // 请求显式 50000 也被夹回 32000）。Codex 这类客户端不带输出限额，写大文件/长分析
@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
@@ -107,6 +108,7 @@ type continueReader struct {
 	body     []byte // 已发往上游的原始请求体（续写时在其 messages 后追加）
 	clientIP string
 	meta     upstream.ChatMeta
+	grants   livecfg.Policy
 
 	cur io.ReadCloser
 	br  *bufio.Reader
@@ -242,7 +244,15 @@ func newContinueReaderWithFloor(ctx context.Context, up *upstream.Client, acct *
 	r := &continueReader{ctx: ctx, up: up, acct: acct, body: body, clientIP: clientIP, meta: meta, cur: rc,
 		lastClientAt: time.Now(), budgetFloor: budgetFloor}
 	r.br = bufio.NewReaderSize(rc, 64*1024)
-	r.limitSet, r.limit = bodyOutputLimit(body)
+	if meta.Behavior != nil {
+		r.grants = meta.Behavior.Policy & (livecfg.Narration | livecfg.ToolOnly | livecfg.Browser | livecfg.Starved | livecfg.Length)
+		if !meta.Behavior.Policy.Allows(livecfg.Budget) {
+			r.budgetFloor = 0
+		}
+	}
+	if r.grants != 0 {
+		r.limitSet, r.limit = bodyOutputLimit(body)
+	}
 	r.openCtx, r.stopOpen = context.WithCancel(ctx)
 	return r
 }
@@ -443,7 +453,10 @@ func (r *continueReader) frame(payload string) {
 					deltaNonEmpty = true
 				}
 				if s, ok := d["content"].(string); ok && s != "" {
-					visible, hidden := r.filterBrowserContent(s)
+					visible, hidden := s, false
+					if r.grants.Allows(livecfg.Browser) {
+						visible, hidden = r.filterBrowserContent(s)
+					}
 					r.text.WriteString(s)
 					if hidden {
 						hiddenContentOnly = visible == ""
@@ -696,9 +709,15 @@ func (r *continueReader) endSegment(sawDone bool) {
 	}
 	// A candidate that was cut before its closing brace must be returned to the
 	// client verbatim; otherwise the filtering layer would swallow normal text.
-	r.flushBrowserHold()
+	if r.grants.Allows(livecfg.Browser) {
+		r.flushBrowserHold()
+	}
 	// 本段 usage 计入记账合计：必须在任何换段（救援、续写、盲重试）之前。
 	r.flushSegUsage()
+	if r.grants == 0 {
+		r.finishStream(sawDone)
+		return
+	}
 	// 安全续写段的裁决：拿到完整工具调用就采纳（继续正常收尾），否则回滚到首段终态。
 	r.settleToolOnly(sawDone)
 	r.decideNext(sawDone, switchStarved)
@@ -720,25 +739,25 @@ const (
 // 规则各自记了用过（starvedTried 等），不会重复发起。
 func (r *continueReader) decideNext(sawDone bool, from int) {
 	r.rescueWhy = r.rescueWhy[:0]
-	if from <= switchStarved && r.tryStarvedRetry() {
+	if from <= switchStarved && r.grants.Allows(livecfg.Starved) && r.tryStarvedRetry() {
 		return
 	}
 	// 浏览器控制标记不是最终答案：不把它透给客户端，补发一次真正的续写。
-	if from <= switchBrowserComplete && r.tryBrowserCompleteRescue() {
+	if from <= switchBrowserComplete && r.grants.Allows(livecfg.Browser) && r.tryBrowserCompleteRescue() {
 		return
 	}
 	// 安全续写（只采纳工具调用）：模型刚看完工具结果却只写一句就收尾。
-	if from <= switchToolOnly && r.tryToolOnlyRescue() {
+	if from <= switchToolOnly && r.grants.Allows(livecfg.ToolOnly) && r.tryToolOnlyRescue() {
 		return
 	}
 	// 预告式收尾（finish=stop + 正文停在「……：」上 + 工具类请求）：续写剩余内容。
 	// 这条必须排在 canContinue 之前判断，但两者互斥（后者要求 finish=length 或断流）。
-	if from <= switchNarration && r.tryNarrationRetry() {
+	if from <= switchNarration && r.grants.Allows(livecfg.Narration) && r.tryNarrationRetry() {
 		return
 	}
 	if from > switchContinue {
 		// 续写请求本身失败：落到收尾（回放 length 或补 error 帧，日志已在失败回调里记过）。
-	} else if r.canContinue(sawDone) {
+	} else if r.grants.Allows(livecfg.Length) && r.canContinue(sawDone) {
 		// 必须是「断流盲重试」还是「length 截断续写」（r.finish 在续写成功后被重置）。
 		blind := !sawDone && r.finish == ""
 		body, err := r.continuationBody()
@@ -1026,7 +1045,7 @@ func (r *continueReader) continuationBodyWithNudge(nudge string) ([]byte, error)
 	// 不放大客户端额度，只把预算从思考手里拿回来）。
 	// 额度被网关抬过（budgetWasRaised）同样关思考：这一档的思考本身就要吃掉大半
 	// 额度，继续开着只会让第二段卡在同一个上限上。
-	if r.limitSet && (r.starvedByThinking() || r.budgetWasRaised()) {
+	if r.grants.Allows(livecfg.Starved) && r.limitSet && (r.starvedByThinking() || r.budgetWasRaised()) {
 		model, _ := obj["model"].(string)
 		if _, has := obj["thinking"].(map[string]any); has || upstream.ThinkingSwitchSupported(model) {
 			obj["thinking"] = map[string]any{"type": "disabled"}

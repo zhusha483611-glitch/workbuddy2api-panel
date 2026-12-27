@@ -371,7 +371,7 @@ func TestResponsesStreamCutAutoContinued(t *testing.T) {
 		return 200, testSeg2Text
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	h := NewHandler(Config{Pool: p, Upstream: up, Policy: continuationTestPolicy})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses",
 		strings.NewReader(`{"model":"m","stream":true,"input":"hi"}`)))

@@ -140,7 +140,7 @@ func TestStarvedContinueDisabledForNonSwitchableModel(t *testing.T) {
 	acct := &auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999}
 	r := newContinueReader(context.Background(), &upstream.Client{}, acct,
 		[]byte(`{"model":"glm-5.2","max_tokens":8192,"reasoning_effort":"max","messages":[]}`),
-		"1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader("")))
+		"1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader("")))
 	r.segCompletion, r.segThink = 8192, 7612
 	raw, err := r.continuationBody()
 	if err != nil {

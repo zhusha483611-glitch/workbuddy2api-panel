@@ -3398,7 +3398,7 @@ func TestPseudoStreamOffKeepsCutAsErrorFrame(t *testing.T) {
 		return 200, cut, true
 	})
 	p := testPoolWith(&auth.Auth{UID: "po1", AccessToken: "at-po1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	h := NewHandler(Config{Pool: p, Upstream: up, Policy: continuationTestPolicy})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(headKeepaliveStreamBody)))
 	if rec.Code != http.StatusOK {

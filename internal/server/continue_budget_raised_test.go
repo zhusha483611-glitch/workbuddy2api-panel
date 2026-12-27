@@ -49,7 +49,7 @@ func TestContinueAllowedWhenBudgetRaised(t *testing.T) {
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) { return 200, testSeg2Text })
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(highClientBody), "1.2.3.4", upstream.ChatMeta{},
+		[]byte(highClientBody), "1.2.3.4", continuationMeta(),
 		io.NopCloser(strings.NewReader(testSeg1Text)), upstream.MinOutputBudget("high"))
 	out, err := io.ReadAll(r)
 	if err != nil {
@@ -81,7 +81,7 @@ func TestContinueStillBlockedForPureClientLimit(t *testing.T) {
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":8192,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`),
-		"1.2.3.4", upstream.ChatMeta{},
+		"1.2.3.4", continuationMeta(),
 		io.NopCloser(strings.NewReader(testSeg1Text)), upstream.MinOutputBudget("high"))
 	out, err := io.ReadAll(r)
 	if err != nil {
@@ -106,7 +106,7 @@ func TestContinueWhenClientLimitIsLongAnswer(t *testing.T) {
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":32000,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`),
-		"1.2.3.4", upstream.ChatMeta{},
+		"1.2.3.4", continuationMeta(),
 		io.NopCloser(strings.NewReader(testSeg1Text)), upstream.MinOutputBudget("high"))
 	out, err := io.ReadAll(r)
 	if err != nil {
@@ -145,7 +145,7 @@ func TestContinueLimitedExceptionsGated(t *testing.T) {
 		up, reqs := fakeContinueUpstream(t, func(call int) (int, string) { return 200, seg })
 		r := newContinueReaderWithFloor(context.Background(), up,
 			&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-			[]byte(c.body), "1.2.3.4", upstream.ChatMeta{},
+			[]byte(c.body), "1.2.3.4", continuationMeta(),
 			io.NopCloser(strings.NewReader(seg)), upstream.MinOutputBudget("high"))
 		out, err := io.ReadAll(r)
 		if err != nil {

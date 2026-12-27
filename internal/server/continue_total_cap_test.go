@@ -39,7 +39,7 @@ func TestContinueGoesBeyondThreeSegmentsWhenBudgetLeft(t *testing.T) {
 	})
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(highClientBody), "1.2.3.4", upstream.ChatMeta{},
+		[]byte(highClientBody), "1.2.3.4", continuationMeta(),
 		io.NopCloser(strings.NewReader(cutSegment("s0", 4096))), upstream.MinOutputBudget("low"))
 	out := readReader(t, r)
 	// 下限 4096 × 4 = 16384 累计上限 → 1 原生段 + 3 续写段。
@@ -58,7 +58,7 @@ func TestContinueStopsAtTotalOutputCap(t *testing.T) {
 	})
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(highClientBody), "1.2.3.4", upstream.ChatMeta{},
+		[]byte(highClientBody), "1.2.3.4", continuationMeta(),
 		io.NopCloser(strings.NewReader(cutSegment("s0", 4096))), 4096)
 	out := readReader(t, r)
 	// 4 × 4096 = 16384 到顶，第 5 段不再发。
@@ -82,7 +82,7 @@ func TestContinueNoUsageFallsBackToSegmentCeiling(t *testing.T) {
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) { return 200, noUsage })
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(highClientBody), "1.2.3.4", upstream.ChatMeta{},
+		[]byte(highClientBody), "1.2.3.4", continuationMeta(),
 		io.NopCloser(strings.NewReader(noUsage)), 4096)
 	out := readReader(t, r)
 	if len(*reqs) != maxContinueSegments-1 {
@@ -127,7 +127,7 @@ func TestContinueNoLimitLongAnswerNotCappedByFloor(t *testing.T) {
 		r := newContinueReaderWithFloor(context.Background(), up,
 			&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 			[]byte(`{"model":"cn:deepseek-v4.1-flash","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`),
-			"1.2.3.4", upstream.ChatMeta{},
+			"1.2.3.4", continuationMeta(),
 			io.NopCloser(strings.NewReader(cutSegment("s0", 32000))), upstream.MinOutputBudget(effort))
 		out := readReader(t, r)
 		if len(*reqs) != noLimitContinueSegments-1 {
@@ -148,7 +148,7 @@ func TestContinueLongAnswerLimitAtLowEffort(t *testing.T) {
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":32000,"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`),
-		"1.2.3.4", upstream.ChatMeta{},
+		"1.2.3.4", continuationMeta(),
 		io.NopCloser(strings.NewReader(cutSegment("s0", 32000))), upstream.MinOutputBudget("low"))
 	out := readReader(t, r)
 	// 上限 32000×4 = 128000 → 1 原生段 + 3 续写段。

@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
-	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
 // 工具调用标记要按**完整性**分流，这是「DSML 修了又像没修」的修复点。
@@ -73,7 +72,7 @@ func TestNarrationRescuesTruncatedMarkup(t *testing.T) {
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) { return 200, segNarrateContinue })
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(toolLoopBody), "1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(seg)), 8192)
+		[]byte(toolLoopBody), "1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(seg)), 8192)
 	out, err := io.ReadAll(r)
 	if err != nil {
 		t.Fatalf("read: %v", err)
@@ -94,7 +93,7 @@ func TestNarrationSkipsCompleteMarkup(t *testing.T) {
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) { return 200, segNarrateContinue })
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(toolLoopBody), "1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(seg)), 8192)
+		[]byte(toolLoopBody), "1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(seg)), 8192)
 	if _, err := io.ReadAll(r); err != nil {
 		t.Fatalf("read: %v", err)
 	}

@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
-	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
 // segReasoningOnlyStop 首段：上游只吐了思考、正文 0B、finish_reason=stop、无工具调用。
@@ -41,7 +40,7 @@ func TestChatRescuesReasoningOnlyStop(t *testing.T) {
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":4096,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`),
-		"1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(segReasoningOnlyStop)), 8192)
+		"1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(segReasoningOnlyStop)), 8192)
 	out, err := io.ReadAll(r)
 	if err != nil {
 		t.Fatalf("read: %v", err)
@@ -73,7 +72,7 @@ func TestChatNoRescueWhenTextPresent(t *testing.T) {
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`),
-		"1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(testSeg2Text)), 8192)
+		"1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(testSeg2Text)), 8192)
 	out, _ := io.ReadAll(r)
 	if len(*reqs) != 0 {
 		t.Fatalf("正常收尾不应重发，实际 %d 次", len(*reqs))
@@ -91,7 +90,7 @@ func TestChatNoRescueWhenNoReasoning(t *testing.T) {
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`),
-		"1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(empty)), 8192)
+		"1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(empty)), 8192)
 	_, _ = io.ReadAll(r)
 	if len(*reqs) != 0 {
 		t.Fatalf("无思考的空回复不应重发，实际 %d 次", len(*reqs))
@@ -106,7 +105,7 @@ func TestChatNoRescueWhenToolCallsSeen(t *testing.T) {
 	r := newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
 		[]byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`),
-		"1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(withTools)), 8192)
+		"1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(withTools)), 8192)
 	_, _ = io.ReadAll(r)
 	if len(*reqs) != 0 {
 		t.Fatalf("工具轮不应重发，实际 %d 次", len(*reqs))
@@ -131,7 +130,7 @@ func TestResponsesReasoningOnlyFailsOnlyAfterRescue(t *testing.T) {
 		}, nil
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	h := NewHandler(Config{Pool: p, Upstream: up, Policy: continuationTestPolicy})
 
 	body := `{"model":"cn:deepseek-v4.1-flash","stream":true,"max_output_tokens":4096,
 		"reasoning":{"effort":"high"},"input":[{"role":"user","content":"你好"}]}`
@@ -166,7 +165,7 @@ func TestChatSkipsReasoningOnlyStopForUserDeliveryTool(t *testing.T) {
 	upStop, reqsStop := fakeContinueUpstream(t, func(int) (int, string) { return 200, testSeg2Text })
 	rStop := newContinueReaderWithFloor(context.Background(), upStop,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(reqBody), "1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(segReasoningOnlyStop)), 8192)
+		[]byte(reqBody), "1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(segReasoningOnlyStop)), 8192)
 	if _, err := io.ReadAll(rStop); err != nil {
 		t.Fatalf("read stop: %v", err)
 	}
@@ -180,7 +179,7 @@ func TestChatSkipsReasoningOnlyStopForUserDeliveryTool(t *testing.T) {
 	upLen, reqsLen := fakeContinueUpstream(t, func(int) (int, string) { return 200, testSeg2Text })
 	rLen := newContinueReaderWithFloor(context.Background(), upLen,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(reqBody), "1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(segLength)), 8192)
+		[]byte(reqBody), "1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(segLength)), 8192)
 	if _, err := io.ReadAll(rLen); err != nil {
 		t.Fatalf("read length: %v", err)
 	}

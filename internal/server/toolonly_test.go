@@ -191,7 +191,7 @@ func TestToolOnlyE2EResponses(t *testing.T) {
 				}, nil
 			})
 			p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-			h := NewHandler(Config{Pool: p, Upstream: up})
+			h := NewHandler(Config{Pool: p, Upstream: up, Policy: continuationTestPolicy})
 
 			var buf bytes.Buffer
 			old := log.Writer()

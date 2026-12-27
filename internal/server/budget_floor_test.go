@@ -53,6 +53,7 @@ func TestStarvedRetryBodyKeepsLargeBudget(t *testing.T) {
 // TestContinuationBodyCarriesFloor 续写段同样带下限，且不放大档位对应的思考预算。
 func TestContinuationBodyCarriesFloor(t *testing.T) {
 	r := &continueReader{
+		grants:      continuationTestPolicy,
 		body:        []byte(`{"model":"cn:deepseek-v4.1-flash","max_tokens":2048,"reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}`),
 		budgetFloor: upstream.MinOutputBudget("max"),
 		limitSet:    true,

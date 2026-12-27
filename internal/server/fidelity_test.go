@@ -71,6 +71,7 @@ func TestFidelityChat(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, requests := fidelityHandler(t, tc.off, tc.first, tc.second)
+			h.cfg.Policy = continuationTestPolicy
 			s := fidelityPost(t, h, "/v1/chat/completions", tc.body)
 			if !strings.Contains(s, `"finish_reason":"`+tc.end+`"`) || strings.Count(s, `"finish_reason":"`) != 1 {
 				t.Errorf("unexpected terminal: %s", s)
@@ -114,6 +115,7 @@ func TestFidelityChat(t *testing.T) {
 
 func TestFidelityResponsesReplay(t *testing.T) {
 	h, requests := fidelityHandler(t, false, segNarrateLeadIn, segNarrateContinue, testSeg2Text)
+	h.cfg.Policy = continuationTestPolicy
 	const start = `{"model":"deepseek-v4.1-flash","instructions":"系统规范","store":true,"stream":true,`
 	s := fidelityPost(t, h, "/v1/responses", start+`"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}],"input":[{"role":"user","content":"看看"},{"type":"function_call","call_id":"c1","name":"read_file","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}`)
 	var id string

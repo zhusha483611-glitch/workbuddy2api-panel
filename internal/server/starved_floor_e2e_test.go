@@ -28,7 +28,7 @@ const segStarvedAllThinking = `data: {"id":"c1","choices":[{"index":0,"delta":{"
 func TestChatStarvedRescueCarriesBudgetFloor(t *testing.T) {
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) { return 200, testSeg2Text })
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	h := NewHandler(Config{Pool: p, Upstream: up, Policy: continuationTestPolicy})
 	// 下限只对目录里有输出上限的模型生效（见 upstream.OutputBudgetFloor）。
 	up.StoreModelMaxOutForTest("cn", map[string]int64{"deepseek-v4.1-flash": 131072})
 	// 首段由 fakeUpstream 风格的 transport 提供：这里直接让 ChatStreamContext 的第一次
@@ -76,7 +76,7 @@ func TestChatStarvedRescueCarriesBudgetFloor(t *testing.T) {
 func TestChatStarvedRescueStreamCarriesBudgetFloor(t *testing.T) {
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) { return 200, testSeg2Text })
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	h := NewHandler(Config{Pool: p, Upstream: up, Policy: continuationTestPolicy})
 	// 下限只对目录里有输出上限的模型生效（见 upstream.OutputBudgetFloor）。
 	up.StoreModelMaxOutForTest("cn", map[string]int64{"deepseek-v4.1-flash": 131072})
 	up.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {

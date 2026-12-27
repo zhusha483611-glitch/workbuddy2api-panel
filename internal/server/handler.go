@@ -2572,7 +2572,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		// 为什么用同账号：上游判定不在账号；同号重发才能保住前缀缓存（同号 97–99%
 		// vs 换号 0–12%），也与上游「同一 credential 重发」的实现一致。
 		resendAborted := false
-		for resend := 0; mayReplay() && resend < advisoryResendMax && isAdvisoryResponse(status, respBody); resend++ {
+		for resend := 0; mayReplay() && resend < advisoryResendMax && isAdvisoryResponse(status, respBody) && !httpGenerated(respBody); resend++ {
 			// 每次被拦都是一次真实上游尝试：st.attempts / 用量视图里的重试放大要可见。
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			delay := advisoryResendBase * time.Duration(resend+1)
@@ -2681,7 +2681,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			// 健康：下一条同类请求会在同一个模型上再撞一次，限流页的推算式额度也会把
 			// 已用错记到别的模型上。反过来也不必担心冷却了「还没试过的降级目标」——
 			// applyErrorPolicy 只在收到错误之后才调用。
-			retry := mayReplay() && chatRejected(status, kind)
+			retry := mayReplay() && chatRejected(status, kind, respBody)
 			if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(string(respBody)) {
 				from := curModel
 				// 先按本轮模型罚账号/记冷却。两种策略都要做：A 在 M 上 6004，
@@ -3397,7 +3397,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		// billUsage 救援重发成功时两次调用 usage 的纯求和（记账口径，与流式 continueReader.billed
 		// 同理）：被丢弃的首个聚合体也是一次计费的上游调用。nil = 只有一次调用，按 resp 记。
 		canEnhance := func() bool {
-			if peek.Stream || !mayReplay() || validation.Rejected {
+			if peek.Stream || !mayReplay() || validation.Rejected || validation.Interrupted {
 				return false
 			}
 			msg, err := firstChoiceMessage(resp)
@@ -4008,8 +4008,38 @@ func egressKey(a *auth.Auth) string {
 }
 
 // 仅在请求被明确拒收时允许重试。5xx 即使带 retry_after 也可能已生成。
-func chatRejected(status int, kind upstream.ErrKind) bool {
-	if status < 400 || status >= 500 || status == http.StatusRequestTimeout {
+func chatRejected(status int, kind upstream.ErrKind, body []byte) bool {
+	if status < 400 || status >= 500 || status == http.StatusRequestTimeout || httpGenerated(body) {
+		return false
+	}
+	// Classify also matches broad cooldown hints (e.g. "too many tokens").
+	// A 400 needs a known rejection, not just a substring in an unknown message.
+	if status == http.StatusBadRequest {
+		var env struct {
+			Code any
+			Msg  string
+		}
+		if json.Unmarshal(body, &env) != nil {
+			return false
+		}
+		code := fmt.Sprint(env.Code)
+		switch kind {
+		case upstream.ErrModelParamInvalid:
+			return code == "11133"
+		case upstream.ErrModelBlocked:
+			return code == "11158"
+		case upstream.ErrSoftRate:
+			return code == "6004" || code == "14003" || code == "6000" && upstream.IsModelRateLimit(string(body)) ||
+				(code == "1" || code == "11140") && env.Msg == "The model provider is rate-limiting requests. Please wait a moment and try again."
+		case upstream.ErrUpstreamBusy:
+			return code == "6020" || code == "6021" || code == "11134"
+		case upstream.ErrSessionDead:
+			return code == "12153"
+		case upstream.ErrAccountFault:
+			return code == "14017" || code == "11140"
+		case upstream.ErrHardCredit:
+			return code == "14018"
+		}
 		return false
 	}
 	switch kind {
@@ -4018,6 +4048,15 @@ func chatRejected(status int, kind upstream.ErrKind) bool {
 		return true
 	}
 	return false
+}
+
+func httpGenerated(body []byte) bool {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' && body[0] != '[' {
+		return bytes.HasPrefix(body, []byte("data:"))
+	}
+	var envelope any
+	return json.Unmarshal(body, &envelope) != nil || upstream.HasGenerationEvidence(envelope)
 }
 
 // 首帧否决只说明下游没收到数据，增强层可能已经消费过一段。

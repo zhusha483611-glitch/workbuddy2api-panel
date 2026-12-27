@@ -137,6 +137,7 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 		// 只在聚合体没有任何可交付产出时生效：有正文/推理/工具调用的流里，
 		// 迟到错误帧不能把已经生成的内容判死。
 		frameErr *StreamFrameError
+		sawError bool // Mixed choices/error frames are not pure errors but still veto rescue.
 	)
 	// 完整 message 只补 delta 尚未给出的字段；正文不能遮掉拒绝或推理。
 	mergeMessageFields := func(msg map[string]any, delta bool) {
@@ -186,6 +187,7 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 				for _, chunk := range chunks {
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
+					sawError = sawError || chunk["error"] != nil
 					if frameErr == nil {
 						frameErr = streamFrameError(chunk)
 						// 托管探测尚未对外交付，错误不能被先前的片段掩盖。
@@ -253,7 +255,7 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 	// 判据只认「正文/推理/工具调用全空」：只要上游真的产出过任何一项，就把内容
 	// 交给客户端（迟到错误帧最多记日志），绝不因为一个错误帧丢掉已生成的内容。
 	if frameErr != nil && empty {
-		frameErr.Generated = usage != nil || sawFinish
+		frameErr.Generated = frameErr.Generated || usage != nil || sawFinish
 		return nil, frameErr
 	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
@@ -262,6 +264,9 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 	// 处理 tool_calls 时早已在用，这里只是让它同时出现在客户端可见的 finish_reason 上。
 	// 正文可由 DONE 独立收尾；工具批次必须有显式终态，迟到的错误不能算正常结束。
 	interrupted := frameErr != nil || (!sawFinish && (!sawDone || batch.seen()))
+	if v != nil {
+		v.Interrupted = interrupted || sawError
+	}
 	if interrupted {
 		finishReason = TruncationFinishReason
 	}
@@ -448,6 +453,32 @@ func StreamErrorFrame(obj map[string]any) (int, string, bool) {
 	return int(code), msg, true
 }
 
+// HasGenerationEvidence checks error envelopes before normalization drops fields.
+func HasGenerationEvidence(value any) bool {
+	switch obj := value.(type) {
+	case map[string]any:
+		for k, v := range obj {
+			if v == nil || v == "" || v == false {
+				continue
+			}
+			switch k {
+			case "usage", "finish_reason", "stop_reason", "content", "reasoning", "reasoning_content", "tool_calls", "function_call", "refusal", "generated", "output", "output_tokens", "completion_tokens":
+				return true
+			}
+			if HasGenerationEvidence(v) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range obj {
+			if HasGenerationEvidence(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // streamFrameError 把一帧错误载荷归一成 *StreamFrameError：
 //   - 标准 {"error":{...}}：原文保留（error 对象里的 code 可能是数字或字符串，
 //     字符串码只用于日志，分类仍以 Payload 为准）；
@@ -473,11 +504,11 @@ func streamFrameError(chunk map[string]any) *StreamFrameError {
 				code = n
 			}
 		}
-		return &StreamFrameError{Code: code, Message: msg, Payload: string(raw)}
+		return &StreamFrameError{Code: code, Message: msg, Payload: string(raw), Generated: HasGenerationEvidence(chunk)}
 	}
 	if code, msg, ok := StreamErrorFrame(chunk); ok {
 		return &StreamFrameError{Code: code, Message: msg,
-			Payload: streamErrorPayload(code, msg, string(raw))}
+			Payload: streamErrorPayload(code, msg, string(raw)), Generated: HasGenerationEvidence(chunk)}
 	}
 	return nil
 }
@@ -1210,7 +1241,7 @@ readLoop:
 				}
 				if probe != nil {
 					if _, hasErr := probe["error"]; hasErr {
-						return &HeadVetoError{Payload: first, Generated: probe["usage"] != nil || probe["choices"] != nil}
+						return &HeadVetoError{Payload: first, Generated: HasGenerationEvidence(probe) || probe["choices"] != nil}
 					}
 					// 流内失败帧（HTTP 200 内嵌顶层 {code,msg}，无 choices；判据同
 					// writeFrame 的 StreamErrorFrame）：首帧即失败同样否决换号——否则
@@ -1218,7 +1249,7 @@ readLoop:
 					// 以「200 + error 帧」透给客户端。payload 改写成标准 error 帧后再带出，
 					// FrameKind 与末端错误映射的口径和 writeFrame 的透出形态一致。
 					if code, msg, ok := StreamErrorFrame(probe); ok {
-						return &HeadVetoError{Payload: streamErrorPayload(code, msg, first), Generated: probe["usage"] != nil}
+						return &HeadVetoError{Payload: streamErrorPayload(code, msg, first), Generated: HasGenerationEvidence(probe)}
 					}
 					// 无可见产出（role-only / usage-only / finish-only）：先攒着不写。
 					// 写出去就交了响应头，紧随其后的额度错误帧只能以 200 透传——

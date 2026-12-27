@@ -17,6 +17,7 @@ func TestE1Replay(t *testing.T) {
 	const refusal = `data: {"choices":[{"delta":{"refusal":"no"}}]}` + "\n\n"
 	const rate = `data: {"error":{"message":"rate limited","code":6004}}` + "\n\ndata: [DONE]\n\n"
 	const cut = `data: {"choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+	const reasoning = `data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}` + "\n\n"
 	const silent = `data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":100}}` + "\n\ndata: [DONE]\n\n"
 	for _, path := range []string{"stream", "pseudo", "sync"} {
 		for _, tc := range []struct {
@@ -28,6 +29,20 @@ func TestE1Replay(t *testing.T) {
 			{"timeout", 0, "", 1},
 			{"server", 502, "bad gateway", 1},
 			{"busy500", 500, `{"code":11134,"retry_policy":{"retry":true,"retry_after":1}}`, 1},
+			{"usage429", 429, `{"usage":{"completion_tokens":2}}`, 1},
+			{"usage6004", 429, `{"code":6004,"usage":{"completion_tokens":2}}`, 1},
+			{"generated", 429, `{"error":{"code":6004,"generated":true}}`, 1},
+			{"finish", 429, `{"code":6004,"choices":[{"finish_reason":"stop"}]}`, 1},
+			{"busyTool", 429, `{"code":6021,"choices":[{"delta":{"tool_calls":[{}]}}]}`, 1},
+			{"paramContent", 400, `{"code":11133,"content":"partial"}`, 1},
+			{"advisoryRefusal", 400, strings.TrimSuffix(advisoryBody, "}") + `,"refusal":"no"}`, 1},
+			{"unknownMessage", 400, `{"code":11130,"msg":"too many tokens"}`, 1},
+			{"unknownParam", 400, `{"code":11130,"msg":"invalid request parameters"}`, 1},
+			{"rejected6004", 429, `{"code":6004}`, 2},
+			{"reasonEOF", 200, reasoning, 1},
+			{"reasonRate", 200, reasoning + rate, 1},
+			{"generatedFrame", 200, `data: {"error":{"code":6004,"message":"rate limited","generated":true}}` + "\n\n", 1},
+			{"browserError", 200, strings.Replace(segBrowserComplete, `"usage":`, `"error":{"code":6004},"usage":`, 1), 1},
 			{"unknownHTTP", 400, `{"code":11130}`, 1},
 			{"adviceOnly", 400, `{"code":11130,"msg":"send it again"}`, 1},
 			{"contentBlocked", 400, `{"code":11128,"msg":"blocked by security policy; do not send it again"}`, 1},
@@ -62,9 +77,9 @@ func TestE1Replay(t *testing.T) {
 			t.Run(path+"/"+name, func(t *testing.T) {
 				body := fmt.Sprintf(`{"model":"deepseek-v4.1-flash","stream":%t,"messages":[{"role":"user","content":"hello"}]}`, path != "sync")
 				switch name {
-				case "refusalStarved":
+				case "refusalStarved", "reasonEOF", "reasonRate":
 					body = strings.Replace(body, `"messages"`, `"max_tokens":100,"messages"`, 1)
-				case "refusalBrowser":
+				case "refusalBrowser", "browserError":
 					body = browserCompleteAgentBody
 				}
 				calls := 0
@@ -103,7 +118,10 @@ func TestE1Replay(t *testing.T) {
 				if path == "sync" && strings.HasPrefix(tc.body, refusal) && !strings.Contains(w.Body.String(), `"refusal":"no"`) {
 					t.Fatalf("lost refusal: %s", w.Body)
 				}
-				if calls != tc.want || p.InFlight("a")+p.InFlight("b") != 0 || strings.Contains(w.Body.String(), "你好") != (tc.name == "rate" || tc.name == "blocked") {
+				if path == "sync" && strings.HasPrefix(name, "reason") && (!strings.Contains(w.Body.String(), `"reasoning_content":"thinking"`) || !strings.Contains(w.Body.String(), `"finish_reason":"length"`)) {
+					t.Errorf("lost partial reasoning or interruption: %s", w.Body)
+				}
+				if calls != tc.want || p.InFlight("a")+p.InFlight("b") != 0 || strings.Contains(w.Body.String(), "你好") != (tc.name == "rate" || tc.name == "blocked" || tc.name == "rejected6004") {
 					t.Fatalf("calls=%d want %d, leases=%d/%d, status=%d body=%s", calls, tc.want, p.InFlight("a"), p.InFlight("b"), w.Code, w.Body)
 				}
 			})

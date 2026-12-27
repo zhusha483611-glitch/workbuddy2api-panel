@@ -133,8 +133,7 @@ func buildClientExtraVars(obj map[string]any, cliVersion, convKey, convReqID str
 }
 
 // trailingInitiator 末条消息的发起方：role=user → "user"，其余（tool / assistant /
-// system 等续跑形态）→ "agent"。客户端按消息内嵌标记判定（本网关的 OpenAI 兼容
-// 入口没有那些标记），用 role 作等价近似。
+// system 等续跑形态，含显式 startsNewUserRequest=false）→ "agent"。
 func trailingInitiator(obj map[string]any) string {
 	msgs, ok := obj["messages"].([]any)
 	if !ok || len(msgs) == 0 {
@@ -144,7 +143,7 @@ func trailingInitiator(obj map[string]any) string {
 	if !ok {
 		return "user"
 	}
-	if role, _ := last["role"].(string); strings.EqualFold(strings.TrimSpace(role), "user") {
+	if role, _ := last["role"].(string); strings.EqualFold(strings.TrimSpace(role), "user") && last["startsNewUserRequest"] != false {
 		return "user"
 	}
 	return "agent"

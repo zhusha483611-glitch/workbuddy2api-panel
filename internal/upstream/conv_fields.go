@@ -142,7 +142,7 @@ func stampCurrentTurn(obj map[string]any, convReqID string) bool {
 		if !ok {
 			continue
 		}
-		if role, _ := m["role"].(string); strings.EqualFold(role, "user") {
+		if role, _ := m["role"].(string); strings.EqualFold(role, "user") && m["startsNewUserRequest"] != false {
 			idx = i
 			break
 		}

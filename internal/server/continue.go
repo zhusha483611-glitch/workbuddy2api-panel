@@ -1034,7 +1034,7 @@ func (r *continueReader) continuationBodyWithNudge(nudge string) ([]byte, error)
 	if rc := r.reason.String(); rc != "" {
 		asst["reasoning_content"] = rc
 	}
-	msgs = append(msgs, asst, map[string]any{"role": "user", "content": internalNudgeText(nudge)})
+	msgs = append(msgs, asst, map[string]any{"role": "user", "content": internalNudgeText(nudge), "startsNewUserRequest": false})
 	obj["messages"] = msgs
 	// 续写段至少带上本轮档位的输出预算下限：这一层是从原始 body 重建的，拿不到首段
 	// 被 upstream 抬过的 max_tokens（见 newContinueReaderWithFloor 的说明）。

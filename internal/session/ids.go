@@ -211,15 +211,16 @@ func TurnKey(body []byte) string {
 	}
 	var obj struct {
 		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
+			Role      string          `json:"role"`
+			Content   json.RawMessage `json:"content"`
+			StartsNew *bool           `json:"startsNewUserRequest"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return ""
 	}
 	for i := len(obj.Messages) - 1; i >= 0; i-- {
-		if obj.Messages[i].Role != "user" {
+		if obj.Messages[i].Role != "user" || (obj.Messages[i].StartsNew != nil && !*obj.Messages[i].StartsNew) {
 			continue
 		}
 		sig := contentSignature(obj.Messages[i].Content)

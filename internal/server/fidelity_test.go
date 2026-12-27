@@ -136,9 +136,13 @@ func checkFidelityChat(t *testing.T, enhanced bool) {
 				t.Errorf("expected tools removed: %v", first)
 			}
 			if calls == 2 {
-				msgs := reqBody(t, (*requests)[1])["messages"].([]any)
+				next := reqBody(t, (*requests)[1])
+				msgs := next["messages"].([]any)
+				if !reflect.DeepEqual(got, msgs[:len(got)]) || first["prompt_cache_key"] != next["prompt_cache_key"] || next["extra_vars"].(map[string]any)["initiator"] != "agent" {
+					t.Errorf("continuation changed prefix, cache or initiator: %v", next)
+				}
 				last := msgs[len(msgs)-1].(map[string]any)
-				if last["role"] != "user" || last["content"] != internalNudgePrefix+tc.nudge || last["startsNewUserRequest"] != true {
+				if last["role"] != "user" || last["content"] != internalNudgePrefix+tc.nudge || last["startsNewUserRequest"] != false || last["conversationRequestId"] != nil {
 					t.Errorf("unexpected synthetic user: %v", last)
 				}
 			}

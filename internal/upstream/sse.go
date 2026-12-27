@@ -345,11 +345,11 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		}
 		// A valid JSON prefix is not proof of a completed tool turn. Do not dispatch
 		// part of a parallel batch after an error or a malformed final fragment.
-		if interrupted || !completeArguments(calls) {
+		if interrupted || finishReason == "length" || finishReason == "content_filter" || !completeArguments(calls) {
 			if finishReason != "content_filter" {
 				finishReason = TruncationFinishReason
 			}
-		} else if len(calls) > 0 {
+		} else {
 			message["tool_calls"] = calls
 		}
 	}

@@ -6,6 +6,20 @@ import (
 	"testing"
 )
 
+func TestFidelityToolTerminal(t *testing.T) {
+	for _, reason := range []string{"length", "content_filter"} {
+		raw := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"` + reason + `"}]}` + "\n\ndata: [DONE]\n\n"
+		resp, err := Aggregate(strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := resp["choices"].([]any)[0].(map[string]any)
+		if c["finish_reason"] != reason || c["message"].(map[string]any)["tool_calls"] != nil {
+			t.Errorf("unsafe %s: %v", reason, c)
+		}
+	}
+}
+
 func TestFidelityAggregateToSSE(t *testing.T) {
 	const call = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","id":"a","function":{"name":"read_file","arguments":"{}"}}]}}]}` + "\n\n"
 	const finish = `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n"

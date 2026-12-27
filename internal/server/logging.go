@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,6 +113,122 @@ type chatStat struct {
 	convSource string
 
 	logged bool
+
+	// Transport callbacks can race with one another and with request teardown.
+	obsMu        sync.Mutex
+	obs          reqlog.Fidelity
+	upstreamTime time.Duration
+}
+
+// observeCall records one dispatched HTTP attempt, never a local preparation failure.
+func (s *chatStat) observeCall(kind string, elapsed time.Duration, finish string, total *int64) {
+	if s == nil {
+		return
+	}
+	s.obsMu.Lock()
+	defer s.obsMu.Unlock()
+	f := &s.obs
+	switch kind {
+	case "first", "failed":
+	case "retry", "retry_failed":
+		f.TransportRetries++
+	case "probe", "probe_failed":
+		f.ProbeCalls++
+	case "continuation", "continuation_failed":
+		f.SemanticRetries++
+	default:
+		return
+	}
+	f.UpstreamCalls++
+	s.upstreamTime += max(elapsed, 0)
+	if strings.HasSuffix(kind, "failed") {
+		return
+	}
+	// A probe or a later continuation is not the original answer.
+	if (kind == "first" || kind == "retry") && f.OriginalFinish == "" {
+		f.OriginalFinish = observedFinish(finish)
+	}
+	if total == nil || *total < 0 {
+		f.MissingUsage++
+	} else if f.BilledTokens == nil {
+		f.BilledTokens = new(*total)
+	} else {
+		*f.BilledTokens += *total
+	}
+}
+
+func observedFinish(v string) string {
+	switch v {
+	case "", "stop", "length", "tool_calls", "function_call", "content_filter", "error", "refusal",
+		"completed", "incomplete", "failed", "cancelled", "end_turn", "stop_sequence", "max_tokens", "tool_use", "pause_turn":
+		return v
+	}
+	return "other"
+}
+
+func (s *chatStat) noteHostedTool() {
+	if s == nil {
+		return
+	}
+	s.obsMu.Lock()
+	s.obs.HostedToolCalls++
+	s.obsMu.Unlock()
+}
+
+func (s *chatStat) noteChange(reason string) {
+	if s == nil {
+		return
+	}
+	// Only gateway-defined codes; never persist free-form upstream diagnostics.
+	switch reason {
+	case "prompt", "history", "thinking", "budget", "narration", "toolonly", "length", "browser", "starved", "markup", "hosted_search", "hosted_image", "model_fallback", "retry", "continuation":
+	default:
+		return
+	}
+	s.obsMu.Lock()
+	defer s.obsMu.Unlock()
+	if !slices.Contains(s.obs.Changes, reason) {
+		s.obs.Changes = append(s.obs.Changes, reason)
+	}
+}
+
+func (s *chatStat) setVisibleTokens(total *int64) {
+	if s == nil {
+		return
+	}
+	s.obsMu.Lock()
+	defer s.obsMu.Unlock()
+	s.obs.VisibleTokens = nil
+	if total != nil && *total >= 0 {
+		s.obs.VisibleTokens = new(*total)
+	}
+}
+
+func (s *chatStat) setReturnedFinish(finish string) {
+	if s == nil {
+		return
+	}
+	s.obsMu.Lock()
+	s.obs.ReturnedFinish = observedFinish(finish)
+	s.obsMu.Unlock()
+}
+
+func (s *chatStat) fidelity() *reqlog.Fidelity {
+	if s == nil {
+		return &reqlog.Fidelity{}
+	}
+	s.obsMu.Lock()
+	defer s.obsMu.Unlock()
+	f := s.obs
+	f.UpstreamMs = s.upstreamTime.Milliseconds()
+	f.Changes = slices.Clone(f.Changes)
+	if f.BilledTokens != nil {
+		f.BilledTokens = new(*f.BilledTokens)
+	}
+	if f.VisibleTokens != nil {
+		f.VisibleTokens = new(*f.VisibleTokens)
+	}
+	return &f
 }
 
 // newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
@@ -760,6 +877,10 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		RequestID: t.id,
 		Path:      t.path,
 		Status:    status,
+	}
+	switch t.path {
+	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/messages":
+		e.Fidelity = t.stat.fidelity()
 	}
 	duration := time.Since(t.start)
 	e.DurationMs = duration.Milliseconds()

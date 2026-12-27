@@ -28,10 +28,39 @@ type promAcc struct {
 	credit                               float64
 }
 
+// Request-wide observations have no model, account, finish or reason labels.
+type promFidelity struct {
+	calls, retries, probes, continuations, tools, missing int64
+	upstream                                              time.Duration
+	billed, visible, billedN, visibleN                    int64
+}
+
+func (m *promFidelity) add(s *chatStat) {
+	s.obsMu.Lock()
+	defer s.obsMu.Unlock()
+	f := &s.obs
+	m.calls += int64(f.UpstreamCalls)
+	m.retries += int64(f.TransportRetries)
+	m.probes += int64(f.ProbeCalls)
+	m.continuations += int64(f.SemanticRetries)
+	m.tools += int64(f.HostedToolCalls)
+	m.missing += int64(f.MissingUsage)
+	m.upstream += s.upstreamTime
+	if f.BilledTokens != nil {
+		m.billed += *f.BilledTokens
+		m.billedN++
+	}
+	if f.VisibleTokens != nil {
+		m.visible += *f.VisibleTokens
+		m.visibleN++
+	}
+}
+
 var promMetrics = struct {
-	mu    sync.Mutex
-	since time.Time
-	by    map[string]*promAcc
+	fidelity promFidelity
+	mu       sync.Mutex
+	since    time.Time
+	by       map[string]*promAcc
 }{since: time.Now(), by: map[string]*promAcc{}}
 
 func noteProm(s *chatStat, total time.Duration) {
@@ -41,6 +70,7 @@ func noteProm(s *chatStat, total time.Duration) {
 	}
 	promMetrics.mu.Lock()
 	defer promMetrics.mu.Unlock()
+	promMetrics.fidelity.add(s)
 	mm := promMetrics.by[model]
 	if mm == nil {
 		if len(promMetrics.by) >= promMetricsCap {
@@ -101,15 +131,16 @@ type ModelStatPayload struct {
 }
 
 type MetricsSnapshot struct {
-	Since  time.Time
-	Total  ModelStatPayload
-	Models []ModelStatPayload
+	fidelity promFidelity
+	Since    time.Time
+	Total    ModelStatPayload
+	Models   []ModelStatPayload
 }
 
 func MetricsSnapshotOf() MetricsSnapshot {
 	promMetrics.mu.Lock()
 	defer promMetrics.mu.Unlock()
-	out := MetricsSnapshot{Since: promMetrics.since}
+	out := MetricsSnapshot{Since: promMetrics.since, fidelity: promMetrics.fidelity}
 	var tot promAcc
 	for name, mm := range promMetrics.by {
 		out.Models = append(out.Models, deriveProm(name, mm))
@@ -281,6 +312,24 @@ func writePromMetrics(snap MetricsSnapshot, health []promRealmHealth, sticky int
 	w.family("wb2api_requests_total", "Chat requests.", "counter")
 	w.sample("wb2api_requests_total", float64(snap.Total.Success), "status", "success")
 	w.sample("wb2api_requests_total", float64(snap.Total.Failed), "status", "failed")
+	f := snap.fidelity
+	w.family("wb2api_upstream_calls_total", "Model HTTP attempts, including failures.", "counter")
+	w.sample("wb2api_upstream_calls_total", float64(f.calls-f.retries-f.probes-f.continuations), "kind", "first")
+	w.sample("wb2api_upstream_calls_total", float64(f.retries), "kind", "retry")
+	w.sample("wb2api_upstream_calls_total", float64(f.probes), "kind", "probe")
+	w.sample("wb2api_upstream_calls_total", float64(f.continuations), "kind", "continuation")
+	w.family("wb2api_upstream_seconds_total", "Cumulative model HTTP time to headers.", "counter")
+	w.sample("wb2api_upstream_seconds_total", f.upstream.Seconds())
+	w.family("wb2api_hosted_tool_calls_total", "Hosted tool executions.", "counter")
+	w.sample("wb2api_hosted_tool_calls_total", float64(f.tools))
+	w.family("wb2api_missing_usage_total", "Model segments without reported total tokens.", "counter")
+	w.sample("wb2api_missing_usage_total", float64(f.missing))
+	w.family("wb2api_usage_tokens_total", "Sum of known token totals only.", "counter")
+	w.sample("wb2api_usage_tokens_total", float64(f.billed), "scope", "billed")
+	w.sample("wb2api_usage_tokens_total", float64(f.visible), "scope", "visible")
+	w.family("wb2api_usage_observations_total", "Requests with a reported token total, including zero.", "counter")
+	w.sample("wb2api_usage_observations_total", float64(f.billedN), "scope", "billed")
+	w.sample("wb2api_usage_observations_total", float64(f.visibleN), "scope", "visible")
 	w.family("wb2api_model_requests_total", "Chat requests by model.", "counter")
 	for _, m := range snap.Models {
 		w.sample("wb2api_model_requests_total", float64(m.Success), "model", m.Model, "status", "success")

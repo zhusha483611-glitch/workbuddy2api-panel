@@ -1,0 +1,118 @@
+package server
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestE9ReturnedFinish(t *testing.T) {
+	for _, path := range []string{"/v1/responses", "/v1/messages"} {
+		for _, mode := range []string{"sync", "stream", "pseudo"} {
+			for _, tc := range []struct{ name, frames, responses, messages string }{
+				{"ok", sseOK, "completed", "end_turn"},
+				{"limit", strings.Replace(sseOK, `"stop"`, `"length"`, 1), "incomplete", "max_tokens"},
+				{"filter", strings.Replace(sseOK, `"stop"`, `"content_filter"`, 1), "incomplete", "refusal"},
+				{"tool", strings.ReplaceAll(webSearchCallStream(), "web_search", "lookup"), "completed", "tool_use"},
+				{"error", `data: {"error":{"message":"failed"}}` + "\n\n", "failed", "error"},
+				{"reasoning", sseReasoningOnly, "failed", "end_turn"},
+				{"hosted", webSearchCallStream(), "completed", "end_turn"},
+				{"early", "", "failed", "error"},
+			} {
+				t.Run(strings.TrimPrefix(path, "/v1/")+"/"+mode+"/"+tc.name, func(t *testing.T) {
+					frames := tc.frames
+					if tc.name == "error" && mode == "stream" {
+						// Force a protocol error after the first visible delta.
+						frames = strings.Split(sseOK, "\n\n")[0] + "\n\n" + frames
+					}
+					f := &searchToolFake{streams: []string{frames, sseOK}}
+					h := newSearchToolHandler(f)
+					h.cfg.PseudoStream = mode == "pseudo"
+					body, want := messagesBodyWithTools(msgClient), tc.messages
+					if tc.name == "hosted" {
+						body = messagesBodyWithTools(`{"type":"web_search_20250305","name":"web_search"}`)
+					}
+					if path == "/v1/responses" {
+						body, want = `{"model":"glm-5.2","input":"hi","stream":true,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`, tc.responses
+						if tc.name == "hosted" {
+							body = `{"stream":true,` + hostedSearchRequest[1:]
+						}
+					}
+					if mode == "sync" {
+						body = strings.Replace(body, `"stream":true`, `"stream":false`, 1)
+					}
+					if tc.name == "early" {
+						body = `{`
+					}
+					tr := &requestTrace{path: path}
+					r := httptest.NewRequest("POST", path, strings.NewReader(body))
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestTraceKey{}, tr)))
+					wire := w.Body.String()
+					marker := `"stop_reason":"` + want + `"`
+					if path == "/v1/responses" {
+						marker = `"status":"` + want + `"`
+						if mode != "sync" {
+							marker = "event: response." + want + "\n"
+						}
+					}
+					if want == "error" || want == "failed" {
+						marker = `"error":`
+						if mode != "sync" && tc.name != "early" {
+							marker = "event: error\n"
+							if want == "failed" {
+								marker = "event: response.failed\n"
+							}
+						}
+					}
+					if !strings.Contains(wire, marker) || (tc.name == "hosted" && len(f.searchQ) != 1) || (tc.name == "early" && f.chatCalls != 0) {
+						t.Fatalf("unexpected delivery %d: %s", w.Code, wire)
+					}
+					if got := tr.event(w.Code).Fidelity.ReturnedFinish; got != want {
+						t.Fatalf("returned %q want %q", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+type e9Disconnect struct {
+	http.ResponseWriter
+	terminal string
+	failed   bool
+}
+
+func (w *e9Disconnect) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.terminal) {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func TestE9Undelivered(t *testing.T) {
+	for path, terminal := range map[string]string{"/v1/responses": "event: response.completed", "/messages": "event: message_stop"} {
+		for _, stream := range []bool{true, false} {
+			h, _ := fidelityHandler(t, true, sseOK)
+			body := messagesBodyWithTools(msgClient)
+			if path == "/v1/responses" {
+				body = `{"model":"glm-5.2","input":"hi","stream":true}`
+			}
+			if !stream {
+				terminal = ""
+				body = strings.Replace(body, `"stream":true`, `"stream":false`, 1)
+			}
+			w := &e9Disconnect{ResponseWriter: httptest.NewRecorder(), terminal: terminal}
+			tr := &requestTrace{path: path}
+			r := httptest.NewRequest("POST", path, strings.NewReader(body))
+			h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestTraceKey{}, tr)))
+			if got := tr.event(200).Fidelity.ReturnedFinish; !w.failed || got != "" {
+				t.Fatalf("%s disconnected=%v finish=%q", path, w.failed, got)
+			}
+		}
+	}
+}

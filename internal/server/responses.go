@@ -38,35 +38,72 @@ func (h *Handler) responsesWebsocketUnsupported(w http.ResponseWriter, r *http.R
 	http.Error(w, "websocket transport unsupported; use POST /v1/responses (set supports_websockets = false)", http.StatusUpgradeRequired)
 }
 
+// Record after serveChat installs the stat and the adapter finishes writing.
+// An empty finish clears any intermediate Chat terminal on disconnect.
+type protocolDelivery struct{ finish string }
+
+func (d *protocolDelivery) record(r *http.Request) {
+	tr := requestTraceFrom(r)
+	if tr == nil {
+		return
+	}
+	if tr.stat == nil {
+		if d.finish == "" {
+			return
+		}
+		// Protocol rejection before serveChat: no model, usage or attempts.
+		tr.stat = &chatStat{think: -1, toks: -1}
+	}
+	tr.stat.setReturnedFinish(d.finish)
+}
+
+// Shared write*Error helpers discard Write errors, so observe the JSON write itself.
+type protocolJSONWriter struct {
+	http.ResponseWriter
+	delivery *protocolDelivery
+	finish   string
+}
+
+func (w protocolJSONWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err == nil && n == len(p) && n > 0 {
+		w.delivery.finish = w.finish
+	}
+	return n, err
+}
+
 func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
+	rw := &responsesWriter{ResponseWriter: w}
+	defer rw.delivery.record(r)
+	errWire := protocolJSONWriter{w, &rw.delivery, "failed"}
 	body, berr := h.readBody(w, r)
 	if berr != nil {
-		h.writeBodyError(w, berr, false)
+		h.writeBodyError(errWire, berr, false)
 		return
 	}
 	// store / previous_response_id 在转 Chat 之前处理：链式请求要把历史展开进 input，
 	// 否则 responsesToChat 会把 previous_response_id 丢掉，模型只看到最后一轮。
 	st, serr := parseResponsesState(body)
 	if serr != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", serr.Error())
+		writeOpenAIError(errWire, http.StatusBadRequest, "invalid_request", serr.Error())
 		return
 	}
 	if st.prevID != "" {
 		expanded, xerr := h.expandPreviousResponse(st, body)
 		if xerr != nil {
-			writeResponsesStateError(w, xerr)
+			writeResponsesStateError(errWire, xerr)
 			return
 		}
 		body = expanded
 	}
 	chat, meta, srv, err := responsesToChat(body)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeOpenAIError(errWire, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 	policy := chatBehavior(r.Context()).Policy
 	if len(srv) > 0 && !policy.Allows(livecfg.HostedSearch) || meta.imageTool && !policy.Allows(livecfg.HostedImage) {
-		writeOpenAIError(w, 400, "invalid_request", "hosted tool is not authorized")
+		writeOpenAIError(errWire, 400, "invalid_request", "hosted tool is not authorized")
 		return
 	}
 	// stream 标志在增强前后不变（增强只追加 messages），先建回程写入器：下面的积分闸
@@ -75,8 +112,8 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		Stream bool `json:"stream"`
 	}
 	_ = json.Unmarshal(chat, &peek)
-	rw := &responsesWriter{ResponseWriter: w, stream: peek.Stream, meta: meta, state: st, store: h.respStore,
-		allowReasoningOnly: bodyDeclaresUserDeliveryTool(chat)}
+	rw.stream, rw.meta, rw.state, rw.store = peek.Stream, meta, st, h.respStore
+	rw.allowReasoningOnly = bodyDeclaresUserDeliveryTool(chat)
 	defer rw.finish()
 	ctx := r.Context()
 	// 有状态请求先登记在途档案：cancel 要在上游第一个 chunk 到达前就生效（此时还没有
@@ -1394,6 +1431,7 @@ func respID(chatID string) string {
 
 type responsesWriter struct {
 	http.ResponseWriter
+	delivery           protocolDelivery
 	stream             bool
 	status             int
 	hdrSent            bool
@@ -1572,7 +1610,7 @@ func (w *responsesWriter) flushJSON() {
 	}
 	if _, hasErr := obj["error"]; hasErr {
 		w.ResponseWriter.WriteHeader(status)
-		_, _ = w.ResponseWriter.Write(w.body)
+		_, _ = protocolJSONWriter{w.ResponseWriter, &w.delivery, "failed"}.Write(w.body)
 		w.discardRecord()
 		return
 	}
@@ -1594,13 +1632,14 @@ func (w *responsesWriter) flushJSON() {
 	if resp["status"] != "incomplete" && !w.allowReasoningOnly && !w.probeAnswer && responsesReasoningOnly(raw) {
 		log.Printf("WARN: [responses] 非流式：上游只返回思考、正文与工具调用皆空 → 502 empty_reasoning_only（交客户端重试）")
 		w.discardRecord()
-		writeOpenAIError(w.ResponseWriter, http.StatusBadGateway, "empty_reasoning_only",
+		writeOpenAIError(protocolJSONWriter{w.ResponseWriter, &w.delivery, "failed"}, http.StatusBadGateway, "empty_reasoning_only",
 			"upstream returned reasoning without output text; retry")
 		return
 	}
-	w.archive(resp, responseStatusOf(resp))
+	finish := responseStatusOf(resp)
+	w.archive(resp, finish)
 	w.ResponseWriter.WriteHeader(status)
-	_, _ = w.ResponseWriter.Write(raw)
+	_, _ = protocolJSONWriter{w.ResponseWriter, &w.delivery, finish}.Write(raw)
 }
 
 // responseStatusOf 取成品对象自己的 status（缺省按 completed：上游正常收尾才会走到这里）。
@@ -2252,7 +2291,11 @@ func (w *responsesWriter) emitCompleted() error {
 	}
 	// 成品先落库再发事件：客户端收到 completed 后立刻 GET 该 id 时档案必须已就位。
 	w.archive(resp, status)
-	return w.emit(typ, map[string]any{"response": resp})
+	if err := w.emit(typ, map[string]any{"response": resp}); err != nil {
+		return err
+	}
+	w.delivery.finish = status
+	return nil
 }
 
 // reasoningOnlyNoOutput 本轮是否「只有思考、没有正文与工具调用」。
@@ -2295,14 +2338,18 @@ func (w *responsesWriter) emitFailed(errObj any) error {
 	}
 	// 失败不落库（只有成品存档才有 GET 价值），顺手清掉在途档案，别让 404 的地方堵着。
 	w.discardRecord()
-	return w.emit("response.failed", map[string]any{
+	if err := w.emit("response.failed", map[string]any{
 		"response": map[string]any{
 			"id":     w.responseID(),
 			"object": "response",
 			"status": "failed",
 			"error":  errObj,
 		},
-	})
+	}); err != nil {
+		return err
+	}
+	w.delivery.finish = "failed"
+	return nil
 }
 
 // emitRaw 原样写一行 SSE（注释帧等无语义载荷）：不进事件序号、不改写内容，
@@ -2346,8 +2393,11 @@ func (w *responsesWriter) emit(typ string, payload map[string]any) error {
 		w.hdrSent = true
 		w.status = http.StatusOK
 	}
-	if _, err := io.WriteString(w.ResponseWriter, "event: "+typ+"\ndata: "+string(raw)+"\n\n"); err != nil {
+	frame := "event: " + typ + "\ndata: " + string(raw) + "\n\n"
+	if n, err := io.WriteString(w.ResponseWriter, frame); err != nil {
 		return err
+	} else if n != len(frame) {
+		return io.ErrShortWrite
 	}
 	w.Flush()
 	return nil

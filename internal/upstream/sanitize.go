@@ -527,11 +527,9 @@ func sanitizeToolCalls(v any, brand bool) bool {
 // 身份类规则恒开、不受 features.sanitize_brand_scope 收窄：那个开关的语义是「用户说的话
 // 不改」，而工具描述是客户端配置，从来不是用户发言（issue #337 里 magpie 的按来源分区
 // 也是把工具描述归到「客户端写的」这一侧）。identity 档下漏洗等于白送一条 11-128 指纹。
-func sanitizeTools(v any) {
-	tools, ok := v.([]any)
-	if !ok {
-		return
-	}
+func sanitizeTools(v any) bool {
+	changed := false
+	tools, _ := v.([]any)
 	for _, t := range tools {
 		tm, ok := t.(map[string]any)
 		if !ok {
@@ -544,9 +542,11 @@ func sanitizeTools(v any) {
 		if d, ok := fn["description"].(string); ok {
 			if s := sanitizeTextWith(d, true); s != d {
 				fn["description"] = s
+				changed = true
 			}
 		}
 	}
+	return changed
 }
 
 // sanitizeMessages 净化 messages 中的 content、reasoning 与 tool_calls；任一命中返回 true。

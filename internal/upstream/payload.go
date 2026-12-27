@@ -220,6 +220,23 @@ func validateChatInput(obj map[string]any, sanitize bool, realm, model string, c
 	return nil
 }
 
+// Snapshot only the fields thinking enhancement can write, including in-place type changes.
+type thinkingFields struct {
+	typ, snake, camel              string
+	hasSnake, hasCamel, hasSummary bool
+}
+
+func readThinkingFields(obj map[string]any) (s thinkingFields) {
+	th, _ := obj["thinking"].(map[string]any)
+	s.typ, _ = th["type"].(string)
+	s.snake, _ = obj["reasoning_effort"].(string)
+	s.camel, _ = obj["reasoningEffort"].(string)
+	_, s.hasSnake = obj["reasoning_effort"]
+	_, s.hasCamel = obj["reasoningEffort"]
+	_, s.hasSummary = obj["reasoning_summary"]
+	return s
+}
+
 func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, behavior *ChatBehavior) ([]byte, string, string, error) {
 	prepareBodyParses.Add(1)
 	obj := decodeChatObject(src, behavior != nil)
@@ -243,6 +260,14 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	} else if err := validateChatInput(obj, sanitize, realm, modelName, maxOut[modelName], efforts[modelName], behavior.Policy); err != nil {
 		return nil, requested, "", err
 	}
+	observe := behavior != nil && behavior.NoteChange != nil
+	var beforeThinking thinkingFields
+	if observe && thinking {
+		beforeThinking = readThinkingFields(obj)
+	}
+	// Compare after lossless alias mapping, before any budget enhancement.
+	beforeBudget := obj["max_tokens"]
+	var historyChanged, promptChanged bool
 	if budget {
 		clampGPTMinMaxTokens(obj)
 		injectCatalogMaxTokens(obj, maxOut)
@@ -272,7 +297,7 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 			obj["messages"], _ = cleanupOrphanToolCalls(msgs)
 		}
 	} else if behavior.Policy.Allows(livecfg.History) {
-		trimHistory(obj, keepRounds)
+		historyChanged = trimHistory(obj, keepRounds)
 	}
 	effort := requested
 	if thinking {
@@ -291,11 +316,11 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 		backfillReasoningContent(obj)
 	}
 	if behavior == nil || behavior.Policy.Allows(livecfg.History) {
-		mirrorUpstreamReasoning(obj)
+		historyChanged = mirrorUpstreamReasoning(obj) || historyChanged
 	}
 	if sanitize && (behavior == nil || behavior.Policy.Allows(livecfg.Prompt)) {
 		if msgs, ok := obj["messages"].([]any); ok {
-			sanitizeMessages(msgs, brandGlobal)
+			promptChanged = sanitizeMessages(msgs, brandGlobal)
 			if behavior != nil && !ValidChatHistory(msgs) {
 				return nil, requested, "", ErrLossyConversion
 			}
@@ -303,7 +328,7 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 		// tools 是客户端自带的能力声明，描述由客户端作者撰写，同样会带身份句
 		// （上游 issue：只洗 messages 时整段工具描述原样出站）。issue #395 同类。
 		// 不看 brandGlobal：工具描述不是用户发言，identity 档下也要洗（issue #337）。
-		sanitizeTools(obj["tools"])
+		promptChanged = sanitizeTools(obj["tools"]) || promptChanged
 	}
 	if behavior == nil {
 		msgs, _ := obj["messages"].([]any)
@@ -329,6 +354,20 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	if err != nil {
 		return src, requested, effort, ErrLossyConversion
 	}
+	if observe {
+		if historyChanged {
+			behavior.NoteChange("history")
+		}
+		if promptChanged {
+			behavior.NoteChange("prompt")
+		}
+		if thinking && beforeThinking != readThinkingFields(obj) {
+			behavior.NoteChange("thinking")
+		}
+		if budget && beforeBudget != obj["max_tokens"] {
+			behavior.NoteChange("budget")
+		}
+	}
 	return out, requested, effort, nil
 }
 
@@ -342,13 +381,13 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 //     tool 配对（配不成对的上游直接 400）。客户端自己断掉的历史仍由后面的
 //     repack/cleanup 兜底。
 //   - keep <= 0 时不动 body（默认关闭，与没有这个功能完全一致）。
-func trimHistory(obj map[string]any, keep int) {
+func trimHistory(obj map[string]any, keep int) bool {
 	if keep <= 0 {
-		return
+		return false
 	}
 	msgs, ok := obj["messages"].([]any)
 	if !ok {
-		return
+		return false
 	}
 	users := make([]int, 0, 8)
 	for i, m := range msgs {
@@ -357,7 +396,7 @@ func trimHistory(obj map[string]any, keep int) {
 		}
 	}
 	if len(users) <= keep {
-		return
+		return false
 	}
 	cut := users[len(users)-keep]
 	kept := make([]any, 0, len(msgs)-cut+4)
@@ -367,6 +406,7 @@ func trimHistory(obj map[string]any, keep int) {
 		}
 	}
 	obj["messages"] = append(kept, msgs[cut:]...)
+	return true
 }
 
 // translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游

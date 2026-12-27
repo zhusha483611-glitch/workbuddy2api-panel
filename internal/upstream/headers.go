@@ -575,8 +575,9 @@ type ChatMeta struct {
 
 // ChatBehavior is fixed at HTTP ingress, before protocol adapters and hosted tools.
 type ChatBehavior struct {
-	Policy  livecfg.Policy
-	Observe func(ChatTiming) // optional, shared by all attempts of this request
+	Policy     livecfg.Policy
+	Observe    func(ChatTiming) // optional, shared by all attempts of this request
+	NoteChange func(string)     // optional, once per applied enhancement after successful preparation
 }
 
 // ChatHeaders 在 common 之上加 chat 专属的账号头。

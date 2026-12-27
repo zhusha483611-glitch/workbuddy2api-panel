@@ -45,15 +45,13 @@ func readsUpstreamReasoning(model string) bool {
 //
 // 只处理 assistant（user/tool 没有思考段）；reasoning 已有非空字符串时不覆盖
 // ——上游若自己写了更权威的版本，不能拿客户端的副本盖掉它。
-func mirrorUpstreamReasoning(obj map[string]any) {
+func mirrorUpstreamReasoning(obj map[string]any) bool {
 	model, _ := obj["model"].(string)
 	if !readsUpstreamReasoning(model) {
-		return
+		return false
 	}
-	msgs, ok := obj["messages"].([]any)
-	if !ok || len(msgs) == 0 {
-		return
-	}
+	changed := false
+	msgs, _ := obj["messages"].([]any)
 	for _, rawMsg := range msgs {
 		msg, ok := rawMsg.(map[string]any)
 		if !ok {
@@ -70,5 +68,7 @@ func mirrorUpstreamReasoning(obj map[string]any) {
 			continue
 		}
 		msg["reasoning"] = rc
+		changed = true
 	}
+	return changed
 }

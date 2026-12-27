@@ -1770,6 +1770,7 @@ func TestModelsDynamic(t *testing.T) {
 
 	// 配置网关策略后：默认档声明改成网关实际会补的档（max → 最高支持档），
 	// 客户端照这个值预填不会把网关补档抵消掉。
+	h.cfg.Policy = livecfg.Thinking
 	up.SetEffortPolicy(&upstream.EffortPolicy{Enabled: true, DefaultEffort: "max"})
 	dynamicModelsCache.Lock()
 	dynamicModelsCache.fetched = time.Time{}

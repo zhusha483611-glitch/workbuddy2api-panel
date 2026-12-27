@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -49,7 +50,7 @@ func (h *Handler) declareReasoning(entry map[string]any, realm, bare string, sup
 
 // effortPolicy 取当前网关思考档位策略（热更后的快照）；未接入上游客户端时 nil。
 func (h *Handler) effortPolicy() *upstream.EffortPolicy {
-	if h.cfg.Upstream == nil {
+	if h.cfg.Upstream == nil || !h.cfg.Policy.Allows(livecfg.Thinking) {
 		return nil
 	}
 	return h.cfg.Upstream.EffortPolicy()

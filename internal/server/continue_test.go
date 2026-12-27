@@ -52,7 +52,7 @@ const testSeg2Text = `data: {"id":"cmpl-2","choices":[{"index":0,"delta":{"conte
 func newTestContinueReader(t *testing.T, up *upstream.Client, body string, rc io.ReadCloser) *continueReader {
 	t.Helper()
 	acct := &auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999}
-	return newContinueReader(context.Background(), up, acct, []byte(body), "1.2.3.4", upstream.ChatMeta{}, rc)
+	return newContinueReader(context.Background(), up, acct, []byte(body), "1.2.3.4", continuationMeta(), rc)
 }
 
 // TestContinueReaderTextCutContinues 正文截断 → 同模型续写；客户端可见流是一条

@@ -35,7 +35,7 @@ func newNarrateReader(t *testing.T, up *upstream.Client, body, seg string) *cont
 	t.Helper()
 	return newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(body), "1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(seg)), 8192)
+		[]byte(body), "1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(seg)), 8192)
 }
 
 // TestNarrationTailSuspends 收尾符判据：只认结构性的「没说完」。

@@ -28,7 +28,7 @@ func narrationHandler(t *testing.T) (*Handler, *[]string) {
 		}, nil
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	return NewHandler(Config{Pool: p, Upstream: up}), reqs
+	return NewHandler(Config{Pool: p, Upstream: up, Policy: continuationTestPolicy}), reqs
 }
 
 const narrateReqMessages = `"messages":[{"role":"user","content":"查 user-store 的批量赋值"},` +

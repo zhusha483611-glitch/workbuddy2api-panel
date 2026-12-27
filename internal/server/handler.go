@@ -40,6 +40,7 @@ const modelLimitDegradeHops = 3
 
 // Config handler 依赖。
 type Config struct {
+	Policy    livecfg.Policy // restart-only grants; zero = native
 	Pool      *pool.Pool
 	Upstream  *upstream.Client
 	APIKey    string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
@@ -530,6 +531,16 @@ func (h *Handler) isPanelPath(p string) bool {
 	return strings.HasPrefix(p, base+"/")
 }
 
+type behaviorKey struct{}
+
+func chatBehavior(ctx context.Context) *upstream.ChatBehavior {
+	b, _ := ctx.Value(behaviorKey{}).(*upstream.ChatBehavior)
+	if b == nil {
+		return &upstream.ChatBehavior{}
+	}
+	return b
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 本地页面跨域（applyCORS，见文件末尾）：CORS 头必须在任何 WriteHeader 之前落，401/403 与
 	// 流式响应也要让浏览器读得到真实错误。面板 / admin 是管理面、与网关同源，
@@ -550,6 +561,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/healthz/") && !h.isPanelPath(p) && h.ipBlocked(r) {
 		writeOpenAIError(w, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
 		return
+	}
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/messages":
+			b := &upstream.ChatBehavior{Policy: h.cfg.Policy.Effective(h.loadLive())}
+			r = r.WithContext(context.WithValue(r.Context(), behaviorKey{}, b))
+		}
 	}
 	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && isChatEntry(r.URL.Path) {
 		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: r.URL.Path}
@@ -2128,6 +2146,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// CacheKeyID：网关派生的粘性会话键，仅用于 prompt_cache_key 的会话段（无
 	// conversation_id 的客户端也能各占一个前缀缓存槽，不再全账号共用一个）。
 	chatMeta := upstream.ChatMeta{
+		Behavior:       chatBehavior(r.Context()),
 		ConversationID: session.ResolveConversationID(body),
 		CacheKeyID:     cacheKeyID,
 	}

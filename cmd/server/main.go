@@ -742,6 +742,7 @@ func main() {
 		Live:              live,
 		Usage:             rec,
 		RequestLog:        requestLog,
+		Policy:            cfg.Policy,
 		PromptMode:        cfg.Prompt.Mode,
 		// 模型降级路由表：读 live 快照（支持面板热更，改完即生效、无需重启）。
 		ModelFallback: func() map[string]string { return live.Load().ModelFallback },
@@ -1416,6 +1417,8 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("global.enabled", current.Global.Enabled, next.Global.Enabled)
 	changed("global.chat_base", current.Global.ChatBase, next.Global.ChatBase)
 	changed("global.billing_base", current.Global.BillingBase, next.Global.BillingBase)
+	changed("behavior.mode", current.Behavior.Mode, next.Behavior.Mode)
+	changed("behavior.allow", current.Behavior.Allow, next.Behavior.Allow)
 	changed("prompt.mode", current.Prompt.Mode, next.Prompt.Mode)
 	changed("prompt.file", current.Prompt.File, next.Prompt.File)
 	changed("prompt.text", current.PromptText, next.PromptText)

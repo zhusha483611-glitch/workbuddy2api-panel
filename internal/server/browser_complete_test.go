@@ -30,7 +30,7 @@ func newBrowserCompleteReader(t *testing.T, up *upstream.Client, seg string) *co
 	t.Helper()
 	return newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u-browser", AccessToken: "at", ExpiresAt: 9999999999},
-		[]byte(browserCompleteAgentBody), "127.0.0.1", upstream.ChatMeta{},
+		[]byte(browserCompleteAgentBody), "127.0.0.1", continuationMeta(),
 		io.NopCloser(strings.NewReader(seg)), 8192)
 }
 

@@ -6,6 +6,7 @@ package upstream
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"math"
 	"regexp"
@@ -13,6 +14,9 @@ import (
 	"strings"
 	"sync/atomic"
 )
+
+// ErrLossyConversion is a request error: never retry a changed body on another account.
+var ErrLossyConversion = errors.New("cannot represent request without changing its meaning")
 
 // reuEscape JS 的 \uXXXX / \u{XXXX} 转义（RE2 没有 \u，只有 \x{...}）。
 var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})`)
@@ -126,7 +130,7 @@ func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[strin
 //   - requested 在 injectThinking 之前抓取，因此不含网关补的默认档——它回答
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
-func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string) ([]byte, string, string) {
+func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, behavior ...*ChatBehavior) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}

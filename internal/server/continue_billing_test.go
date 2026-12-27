@@ -23,7 +23,7 @@ func scriptedChatHandler(t *testing.T, segs ...string) (*Handler, *[]string) {
 	})
 	up.StoreModelMaxOutForTest("cn", map[string]int64{"deepseek-v4.1-flash": 131072})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	return NewHandler(Config{Pool: p, Upstream: up}), reqs
+	return NewHandler(Config{Pool: p, Upstream: up, Policy: continuationTestPolicy}), reqs
 }
 
 func bookedTokens(t *testing.T, h *Handler) (prompt, completion, total int64) {

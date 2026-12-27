@@ -42,7 +42,7 @@ func newToolOnlyReader(t *testing.T, up *upstream.Client, body, seg string) *con
 	t.Helper()
 	return newContinueReaderWithFloor(context.Background(), up,
 		&auth.Auth{UID: "u1", AccessToken: "at-1", ExpiresAt: 9999999999},
-		[]byte(body), "1.2.3.4", upstream.ChatMeta{}, io.NopCloser(strings.NewReader(seg)), 8192)
+		[]byte(body), "1.2.3.4", continuationMeta(), io.NopCloser(strings.NewReader(seg)), 8192)
 }
 
 // TestToolOnlyAdoptsToolCall 续写段给工具调用 → 采纳，客户端收到工具分片。

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
@@ -252,7 +253,9 @@ func (c *Client) defaultWorkBuddyUA() string {
 //
 // 2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包：/v3/config 均改为 RPC 层三段式
 // （CN `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`；
-//  GL `workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`），并带 X-Requested-With。
+//
+//	GL `workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`），并带 X-Requested-With。
+//
 // 2026-12-25 静态拆包（CN 5.13.2 / GL 5.13.4）：同形态，版本段跟常量走
 // （CN `WorkBuddy/5.13.2 … CLI/2.185.0`；GL `workbuddy-ai/5.13.4 … CLI/2.185.0`）。
 //
@@ -546,6 +549,8 @@ func (c *Client) injectCodeBuddyRequest(req *http.Request) {
 // 复用同值；TraceID 透传入站值（空 = 回落 conversationRequestID）。
 // messageID（消息级，每条独立）由 ChatHeaders 内部生成，无需外部可见。
 type ChatMeta struct {
+	// Nil only for standalone background jobs. Never serialize this into headers.
+	Behavior *ChatBehavior
 	// Model 本轮实际请求的网关模型名（已映射后的名字，可带 realm 前缀）。
 	// 只用于网关侧策略（按模型的首字节超时），不注入任何请求头——上游不认识它。
 	Model          string
@@ -565,6 +570,12 @@ type ChatMeta struct {
 	// 对话的模型调用（面板自动任务、夜猫子、工具侧摘要）填 auxiliary。真机另有
 	// compaction / subagent / team 三档，网关没有对应路径，故不预留假值。
 	AgentType string
+}
+
+// ChatBehavior is fixed at HTTP ingress, before protocol adapters and hosted tools.
+type ChatBehavior struct {
+	Policy  livecfg.Policy
+	Observe func(ChatTiming) // optional, shared by all attempts of this request
 }
 
 // ChatHeaders 在 common 之上加 chat 专属的账号头。

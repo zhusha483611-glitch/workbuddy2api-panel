@@ -42,7 +42,42 @@ func TestStripToolCallNamesNoIndexKeepsEveryName(t *testing.T) {
 	}
 }
 
-// TestStreamTailDoesNotAddSecondFinish 断流场景：正文里是原生标记（被还原成调用）+
+func TestMarkupTerminalVeto(t *testing.T) {
+	text := mkBlock(mkInvoke("exec_command", mkParam("cmd", "pwd")))
+	prefix := upstreamSSEWithContent([]string{text}, "")
+	prefix = prefix[:strings.LastIndex(strings.TrimSuffix(prefix, "data: [DONE]\n\n"), "data: ")]
+	const done = "data: [DONE]\n\n"
+	const native = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"real","type":"function","function":{"name":"other","arguments":"{}"}}]},"finish_reason":"stop"}]}` + "\n\n"
+	for _, tail := range []string{done, "", `data: {"error":{"message":"failed"}}` + "\n\n" + done, native + done} {
+		raw := prefix + tail
+		rec := httptest.NewRecorder()
+		if err := StreamHint(rec, strings.NewReader(raw), nil, WithMarkupRepair(NewMarkupRepair(testTools, false))); err != nil {
+			t.Fatal(err)
+		}
+		out := rec.Body.String()
+		if strings.Contains(out, `"name":"exec_command"`) || strings.Contains(out, `"id":"real"`) != (tail == native+done) || strings.Contains(out, `"error"`) != (tail == "" || strings.Contains(tail, `"error"`)) {
+			t.Fatalf("stream: %s", out)
+		}
+		var got strings.Builder
+		for _, f := range viewSSE(t, out) {
+			got.WriteString(f.content)
+		}
+		if got.String() != text {
+			t.Fatalf("stream content=%q", got.String())
+		}
+		resp, err := NewMarkupRepair(testTools, false).Aggregate(strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+		calls := aggregateCalls(msg)
+		if msg["content"] != text || (tail == native+done && (len(calls) != 1 || calls[0].(map[string]any)["id"] != "real")) || (tail != native+done && len(calls) != 0) {
+			t.Fatalf("aggregate: %v", msg)
+		}
+	}
+}
+
+// TestStreamTailDoesNotAddSecondFinish 断流场景：正文里是原生标记 +
 // continue 层补的 length 截断终态。流尾兜底此前会再补一条 tool_calls，一条流两个
 // finish_reason，后一个把「截断」洗成「正常收尾」。
 func TestStreamTailDoesNotAddSecondFinish(t *testing.T) {
@@ -55,14 +90,19 @@ func TestStreamTailDoesNotAddSecondFinish(t *testing.T) {
 		if err := StreamHint(rec, strings.NewReader(raw), nil, WithMarkupRepair(repair)); err != nil {
 			t.Fatal(err)
 		}
-		if repair.Converted() == 0 {
-			t.Fatalf("前置条件不成立：标记未被还原，测不到该路径（%s）", rec.Body.String())
+		if repair.Converted() != 0 || strings.Contains(rec.Body.String(), `"tool_calls":[`) {
+			t.Fatalf("未正常结束时不得还原标记（%s）", rec.Body.String())
 		}
+		var text strings.Builder
 		var got []string
 		for _, f := range viewSSE(t, rec.Body.String()) {
+			text.WriteString(f.content)
 			if f.finish != "" {
 				got = append(got, f.finish)
 			}
+		}
+		if text.String() != content {
+			t.Fatalf("text=%q", text.String())
 		}
 		return got
 	}
@@ -71,8 +111,7 @@ func TestStreamTailDoesNotAddSecondFinish(t *testing.T) {
 	if got := finishes(t, upstreamSSEWithContent([]string{content}, "length")); len(got) != 1 || got[0] != "length" {
 		t.Fatalf("一条流恰好一个终态且为 length，实际 %v", got)
 	}
-	// 上游从未给终态 → 兜底照旧要补 tool_calls（别把兜底一起关掉）。
-	if got := finishes(t, upstreamSSEWithContent([]string{content}, "")); len(got) != 1 || got[0] != "tool_calls" {
-		t.Fatalf("上游无终态时应兜底补 tool_calls，实际 %v", got)
+	if got := finishes(t, upstreamSSEWithContent([]string{content}, "")); len(got) != 0 {
+		t.Fatalf("上游无终态时不得补 tool_calls，实际 %v", got)
 	}
 }

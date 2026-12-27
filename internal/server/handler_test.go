@@ -2565,7 +2565,7 @@ func TestChatNonStreamRepairsMarkupToolCalls(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 200, markupUpstreamSSE(content), true
 	})
-	h := NewHandler(Config{
+	h := NewHandler(Config{Policy: livecfg.Markup,
 		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
 		Upstream: up,
 	})
@@ -2618,6 +2618,7 @@ func TestChatStreamRepairsMarkupToolCalls(t *testing.T) {
 		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
 		Upstream: up,
 	})
+	h.cfg.Policy = livecfg.Markup
 	reqBody := `{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}],` + declaredToolsBody + `}`
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
@@ -2686,17 +2687,12 @@ func TestChatStreamRepairsMarkupToolCalls(t *testing.T) {
 	}
 }
 
-// --- 弱判定（名单为空）端到端：这是实测最常见的泄漏形态 ---------------------
-
-// TestChatRepairsMarkupWithoutDeclaredTools 请求体里**没有** tools 声明时（tools 在
-// 中转环节丢失是实测常态），弱判定必须照样把正文标记还原成 tool_calls——否则修复层
-// 恰好对主场景不设防。夹具用生产环境真实泄漏的正文。
-func TestChatRepairsMarkupWithoutDeclaredTools(t *testing.T) {
+func TestChatKeepsMarkupWithoutDeclaredTools(t *testing.T) {
 	content := markupFixture("", "ls -la")
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 200, markupUpstreamSSE(content), true
 	})
-	h := NewHandler(Config{
+	h := NewHandler(Config{Policy: livecfg.Markup,
 		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
 		Upstream: up,
 	})
@@ -2706,25 +2702,14 @@ func TestChatRepairsMarkupWithoutDeclaredTools(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
-	if strings.Contains(rec.Body.String(), "\uFF5C") {
-		t.Fatalf("响应里仍残留标记: %s", rec.Body.String())
-	}
 	var resp map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("resp not json: %v body=%s", err, rec.Body)
+		t.Fatal(err)
 	}
 	choice := resp["choices"].([]any)[0].(map[string]any)
 	msg := choice["message"].(map[string]any)
-	tcs, _ := msg["tool_calls"].([]any)
-	if len(tcs) != 1 {
-		t.Fatalf("tool_calls=%#v want 1 个", msg["tool_calls"])
-	}
-	fn, _ := tcs[0].(map[string]any)["function"].(map[string]any)
-	if fn == nil || fn["name"] != "exec_command" {
-		t.Fatalf("function=%#v", tcs[0])
-	}
-	if choice["finish_reason"] != "tool_calls" {
-		t.Errorf("finish_reason=%v want tool_calls", choice["finish_reason"])
+	if _, ok := msg["tool_calls"]; ok || msg["content"] != content || choice["finish_reason"] != "stop" {
+		t.Fatalf("unexpected repair: %v", choice)
 	}
 }
 
@@ -2765,7 +2750,7 @@ func TestChatMarkupRepairStrictModeRejectsUndeclaredTool(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 200, markupUpstreamSSE(content), true
 	})
-	h := NewHandler(Config{
+	h := NewHandler(Config{Policy: livecfg.Markup,
 		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
 		Upstream: up,
 	})

@@ -1446,6 +1446,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		Stream     bool   `json:"stream"`
 		Model      string `json:"model"`
 		ToolChoice any    `json:"tool_choice"`
+		Parallel   *bool  `json:"parallel_tool_calls"`
 	}
 	_ = json.Unmarshal(body, &peek)
 	if strings.TrimSpace(peek.Model) == "" {
@@ -1470,11 +1471,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		}
 	}
 
-	// 工具名名单：上游在没有 tools 的请求里会把工具调用吐成原生标记文本（见
-	// upstream/dsml.go），修复层用它做严格判定。名单来自「本请求声明的 tools」与
-	// 「会话历史里出现过的工具名」两个来源——实测 tools 声明会在中转环节丢失，
-	// 只认前者会让修复层在最需要它的场景下失效。
-	// 在提示词/模型名改写之前取（那些改写不动 tools / messages[].tool_calls 子树）。
+	// 只认本轮入站声明，不从历史或后续托管工具注入中推断授权。
 	declaredTools := toolNamesIfPresent(body)
 
 	// realm 前缀解析（D6）：model 名可能带 "[realm:]" 前缀。剥出 realm + bareModel，
@@ -2069,6 +2066,23 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		local := *behavior
 		local.Policy &^= livecfg.ToolOnly | livecfg.Narration | livecfg.Browser | livecfg.Length | livecfg.Starved | livecfg.Markup
 		behavior = &local
+	}
+	var markupTools map[string]bool
+	if behavior.Policy.Allows(livecfg.Markup) {
+		switch choice := peek.ToolChoice.(type) {
+		case nil:
+			markupTools = declaredTools
+		case string:
+			if choice == "auto" || choice == "required" {
+				markupTools = declaredTools
+			}
+		case map[string]any:
+			fn, _ := choice["function"].(map[string]any)
+			name, _ := fn["name"].(string)
+			if choice["type"] == "function" && declaredTools[name] {
+				markupTools = map[string]bool{name: true}
+			}
+		}
 	}
 	if behavior.Policy.Allows(livecfg.Prompt) && h.cfg.PromptText != "" {
 		switch h.cfg.PromptMode {
@@ -2873,6 +2887,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			h.cfg.Session.BindForModel(bindKey, acct.UID, stickyModelFor(curModel))
 		}
 		var budgetFloor int64
+		repair := upstream.NewMarkupRepair(markupTools, false)
+		repair.SingleCall = peek.Parallel != nil && !*peek.Parallel
 		if behavior.Policy.Allows(livecfg.Budget) {
 			budgetFloor = h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)
 		}
@@ -2890,11 +2906,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
-			// 标记修复：上游在没有 tools 的请求里会把工具调用吐成原生标记文本，
-			// 这里在透传前还原成 delta.tool_calls（见 upstream/dsml.go）。
-			// 第二个参数 true = 名单为空时启用弱判定——tools 声明在链路上丢失是
-			// 实测最常见的泄漏成因，只做严格判定等于对主场景不设防。
-			repair := upstream.NewMarkupRepair(declaredTools, true)
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithToolValidation(), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
@@ -3162,6 +3173,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			return
 		}
 		// 伪流式与同步共用聚合错误出口；客户端尚未收到正文不代表可以重放。
+		mrepair := repair
 		var resp, billUsage map[string]any
 		var aerr error
 		if peek.Stream {
@@ -3170,7 +3182,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			cont.pseudo = true
 			stats := newChatStatsReaderSince(cont, st.start)
 			stopKeepalive := upstream.PseudoKeepalive(w, h.cfg.HeadKeepalive)
-			resp, aerr = upstream.Aggregate(stats)
+			resp, aerr = mrepair.Aggregate(stats)
 			stopKeepalive()
 			cont.Close()
 			billUsage = cont.billedUsage()
@@ -3183,7 +3195,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			}
 			st.ttfb = stats.TTFB()
 		} else {
-			resp, aerr = upstream.Aggregate(rc)
+			resp, aerr = mrepair.Aggregate(rc)
 			rc.Close()
 		}
 		if aerr != nil {
@@ -3274,7 +3286,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 		if !peek.Stream && behavior.Policy.Allows(livecfg.Starved) && aggregateStarved(resp) && bodyHasOutputLimit(body) {
 			if rb, ok := starvedRetryBodyWithFloor(body, budgetFloor); ok {
 				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
-					if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
+					if resp2, e3 := mrepair.Aggregate(rc2); e3 == nil {
 						rc2.Close()
 						// 客户端只收到救援这次的内容，看到的 usage 也只是这次的；记账两次相加。
 						u1, _ := resp["usage"].(map[string]any)
@@ -3306,7 +3318,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 			if declared || toolTurn {
 				if rb, ok := browserCompleteRetryBody(body, resp, budgetFloor); ok {
 					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
-						if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
+						if resp2, e3 := mrepair.Aggregate(rc2); e3 == nil {
 							rc2.Close()
 							u1, _ := resp["usage"].(map[string]any)
 							u2, _ := resp2["usage"].(map[string]any)
@@ -3329,10 +3341,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func
 				}
 			}
 		}
-		// 标记修复（非流式）：把正文里的原生工具调用标记还原成 message.tool_calls。
-		// 只在「没有结构化 tool_calls」且「finish_reason 为 stop」时生效（见 dsml.go）；
-		// 名单为空时走弱判定（tools 声明在中转环节丢失是常态）。
-		mrepair := upstream.RepairAggregatedResponse(resp, declaredTools, true)
 		if n := mrepair.Converted(); n > 0 {
 			log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
 				bareModel, n, len(declaredTools))

@@ -21,19 +21,11 @@
 // 本文件是最后一道防线：在出站响应（流式与非流式）里识别这段标记，还原成标准的
 // tool_calls / delta.tool_calls。
 //
-// 判定分两级，因为「客户端声明了哪些工具」这件事在链路上并不可靠——实测最常见的
-// 泄漏场景恰恰是 tools 声明在中转环节丢失，此时请求体里根本没有 tools 名单：
-//
-//	严格判定（名单非空）：块内每个 invoke 的工具名都必须在名单里。
-//	弱判定（名单为空）：只要求块结构完美闭合、块内不夹带正文，且每个工具名形如
-//	  合法标识符（markupToolNameRe）。模型在正文里「讨论」这段语法时写出的多是
-//	  <tool_name>、NAME 之类占位符，会被形态检查挡住。
-//
-// 两级判定共同的硬性前提（任一不满足即原文透出）：
+// 仅显式授权兼容且每个 invoke 都在本轮声明内才可转换。另须满足：
 //
 //   - 标记块完整闭合，块内除 invoke/parameter 与空白外没有夹带其他正文；
 //   - 本回合上游没有给出任何结构化 tool_calls（不覆盖真实调用）；
-//   - 非流式路径额外要求 finish_reason 为 stop（length 表示正文被截断，不作解释）。
+//   - 必须有显式 stop，不能从 DONE 或 EOF 推断。
 //
 // 任何一条不满足 → 原文逐字节原样透出。修复层绝不吞字节：所有「拿不准」的分支都
 // 走回吐路径。
@@ -73,8 +65,6 @@ var (
 )
 
 // markupToolNameRe 是工具名的合理形态：各家 SDK 的工具名一律是这种标识符。
-// 弱判定（客户端没给出 tools 名单）时用它兜底，挡住模型在正文里「讨论」这段语法
-// 时写出的 <tool_name>、NAME 之类占位符。
 var markupToolNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,63}$`)
 
 // markupMaxBlockBytes 单次标记块的累积上限。正常块从几百字节（一条 ls）到几十 KB
@@ -91,32 +81,28 @@ type MarkupCall struct {
 // MarkupRepair 是流式与非流式共用的标记修复状态机。
 // 非并发安全：一条响应流一个实例。零值不可用，请用 NewMarkupRepair 构造。
 type MarkupRepair struct {
-	allowed      map[string]bool
-	allowUnknown bool
-	hold         string // 已确认可能属于标记、但还不足以判定的尾部缓冲
-	inBlock      bool   // 已消费掉 markupOpen，正在块内部累积
-	seen         int    // 识别到的标记块数（含被拒绝的）
-	orphan       int    // 透出的正文里「缺外层 calls 包裹」的 invoke 头个数（只诊断，不转换）
-	residue      int    // 被剪掉的「整行只有 DSML 闭标签」残片行数（issue #346）
-	pending      string // 尾部可能是被增量边界截断的闭标签残片，留到下一片再判
-	rejected     int    // 识别到但未转换的块数（观测/排障用）
-	converted    int    // 已还原的调用数（观测用）
+	allowed    map[string]bool
+	SingleCall bool   // 客户端显式禁止并行时，不转换多调用批次。
+	hold       string // 已确认可能属于标记、但还不足以判定的尾部缓冲
+	inBlock    bool   // 已消费掉 markupOpen，正在块内部累积
+	seen       int    // 识别到的标记块数（含被拒绝的）
+	orphan     int    // 透出的正文里「缺外层 calls 包裹」的 invoke 头个数（只诊断，不转换）
+	residue    int    // 被剪掉的「整行只有 DSML 闭标签」残片行数（issue #346）
+	pending    string // 尾部可能是被增量边界截断的闭标签残片，留到下一片再判
+	rejected   int    // 识别到但未转换的块数（观测/排障用）
+	converted  int    // 已还原的调用数（观测用）
 }
 
 // NewMarkupRepair 按客户端声明的工具名构造修复器。
 //
-// allowed 为请求体里提取到的工具名集合（可能为空——tools 声明在中转环节丢失是常态）。
-// allowUnknown 为 true 时启用弱判定：名单为空也尝试修复，改由「块结构完美 + 工具名
-// 形如标识符」把关。见文件头「判定分两级」。
-//
-// 两者都为空/为 false → 修复器整体禁用（Enabled() 为 false），Feed 恒等透传。
-func NewMarkupRepair(allowed map[string]bool, allowUnknown bool) *MarkupRepair {
-	return &MarkupRepair{allowed: allowed, allowUnknown: allowUnknown}
+// 保留旧布尔参数兼容调用方，但不再允许弱判定。
+func NewMarkupRepair(allowed map[string]bool, _ bool) *MarkupRepair {
+	return &MarkupRepair{allowed: allowed}
 }
 
 // Enabled 报告修复器是否启用。
 func (r *MarkupRepair) Enabled() bool {
-	return r != nil && (len(r.allowed) > 0 || r.allowUnknown)
+	return r != nil && len(r.allowed) > 0
 }
 
 // Converted 返回本次流里已还原的工具调用总数（观测用）。
@@ -355,10 +341,8 @@ func markupStartCandidate(s string) int {
 // parseMarkupBlock 解析 calls 块内部（外层起止标记之间的内容）。
 //
 // 成功要求：块内除 invoke 与空白外没有别的字节；每个 invoke 都闭合；每个 invoke 的
-// 参数列表合法；工具名判定通过。工具名判定按 allowed 是否为空分两级（见文件头）：
-// 名单非空走严格比对，名单为空走形态检查。任一不满足返回 ok=false，由调用方原文回吐。
+// 参数列表合法；每个工具都必须由客户端本轮声明。
 func parseMarkupBlock(inner string, allowed map[string]bool) ([]MarkupCall, bool) {
-	strict := len(allowed) > 0
 	var out []MarkupCall
 	pos := 0
 	for {
@@ -381,12 +365,8 @@ func parseMarkupBlock(inner string, allowed map[string]bool) ([]MarkupCall, bool
 		if !ok {
 			return nil, false
 		}
-		if strict {
-			if !allowed[name] {
-				return nil, false // 工具名不在客户端声明的 tools 里 → 不认，原文透出
-			}
-		} else if !markupToolNameRe.MatchString(name) {
-			return nil, false // 名单缺失时的弱判定：名字不像工具名 → 不认，原文透出
+		if !allowed[name] || !markupToolNameRe.MatchString(name) {
+			return nil, false
 		}
 		out = append(out, MarkupCall{Name: name, Arguments: args})
 	}
@@ -402,8 +382,7 @@ func parseMarkupBlock(inner string, allowed map[string]bool) ([]MarkupCall, bool
 // parseMarkupParams 解析一个 invoke 内部的 parameter 列表，产出 JSON 对象文本。
 //
 // string="true" 的取值按原文字符串处理（走 JSON 转义，命令里的换行/引号/反斜杠
-// 原样保留）；其余先按 JSON 解析，失败则退化为字符串——参数值永远不丢，最坏情况
-// 是类型不如模型本意。无参数的工具产出 "{}"。
+// 原样保留）；其余须是合法 JSON，不猜测参数类型。
 func parseMarkupParams(body string) (string, bool) {
 	args := map[string]any{}
 	pos := 0
@@ -416,6 +395,9 @@ func parseMarkupParams(body string) (string, bool) {
 			return "", false
 		}
 		name := body[pos+loc[2] : pos+loc[3]]
+		if _, duplicate := args[name]; duplicate || strings.TrimSpace(name) == "" {
+			return "", false
+		}
 		isString := loc[4] >= 0 && body[pos+loc[4]:pos+loc[5]] == "true"
 		valStart := pos + loc[1]
 		end := strings.Index(body[valStart:], markupParamClose)
@@ -428,12 +410,10 @@ func parseMarkupParams(body string) (string, bool) {
 			args[name] = raw
 			continue
 		}
-		var v any
-		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &v) == nil {
-			args[name] = v
-		} else {
-			args[name] = raw
+		if !json.Valid([]byte(raw)) {
+			return "", false
 		}
+		args[name] = json.RawMessage(raw)
 	}
 	if strings.TrimSpace(body[pos:]) != "" {
 		return "", false
@@ -447,18 +427,12 @@ func parseMarkupParams(body string) (string, bool) {
 
 // ToolNameAllowlist 从客户端请求体里收集「可用于判定工具调用」的工具名集合。
 //
-// 两个来源都要，因为二者会分别缺失：
-//  1. 本请求声明的工具：OpenAI tools[].function.name、Responses 风格裸 tools[].name、
-//     旧版 functions[].name。tools 声明在中转环节丢失是实测常态。
-//  2. 会话历史里出现过的工具：messages[].tool_calls[].function.name 与旧版
-//     messages[].function_call.name。多轮会话里这份名单几乎总在，且天然可信——
-//     它是客户端自己写进历史的工具名。
-//
-// 两个来源都为空 → 返回 nil，由调用方决定是否启用弱判定（见 NewMarkupRepair）。
+// 仅看本轮函数声明，历史调用不构成授权。
 // 解析失败按空处理（不编造名单）。
 func ToolNameAllowlist(body []byte) map[string]bool {
 	var req struct {
 		Tools []struct {
+			Type     string `json:"type"`
 			Name     string `json:"name"`
 			Function *struct {
 				Name string `json:"name"`
@@ -467,22 +441,15 @@ func ToolNameAllowlist(body []byte) map[string]bool {
 		Functions []struct {
 			Name string `json:"name"`
 		} `json:"functions"`
-		Messages []struct {
-			ToolCalls []struct {
-				Function *struct {
-					Name string `json:"name"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-			FunctionCall *struct {
-				Name string `json:"name"`
-			} `json:"function_call"`
-		} `json:"messages"`
 	}
 	if json.Unmarshal(body, &req) != nil {
 		return nil
 	}
 	names := map[string]bool{}
 	for _, t := range req.Tools {
+		if t.Type != "function" {
+			continue
+		}
 		if t.Function != nil && t.Function.Name != "" {
 			names[t.Function.Name] = true
 			continue
@@ -494,16 +461,6 @@ func ToolNameAllowlist(body []byte) map[string]bool {
 	for _, f := range req.Functions {
 		if f.Name != "" {
 			names[f.Name] = true
-		}
-	}
-	for _, m := range req.Messages {
-		for _, tc := range m.ToolCalls {
-			if tc.Function != nil && tc.Function.Name != "" {
-				names[tc.Function.Name] = true
-			}
-		}
-		if m.FunctionCall != nil && m.FunctionCall.Name != "" {
-			names[m.FunctionCall.Name] = true
 		}
 	}
 	if len(names) == 0 {
@@ -518,16 +475,21 @@ func ToolNameAllowlist(body []byte) map[string]bool {
 // 保证不覆盖真实调用，后者保证正文没有被 max_tokens 截断（截断的正文里标记必然
 // 不完整，本来也解析不出来，这里只是把语义写明确）。
 //
-// 工具名判定按 allowed/allowUnknown 走严格或弱判定（见 NewMarkupRepair）。
 // 返回本次使用的修复器，调用方据 Converted/Seen/Rejected 记观测。
 func RepairAggregatedResponse(resp map[string]any, allowed map[string]bool, allowUnknown bool) *MarkupRepair {
 	r := NewMarkupRepair(allowed, allowUnknown)
-	if !r.Enabled() {
-		return r
-	}
-	choices, ok := resp["choices"].([]any)
-	if !ok {
-		return r
+	r.repairResponse(resp)
+	return r
+}
+
+func excludesMarkup(msg map[string]any) bool {
+	return len(aggregateCalls(msg)) > 0 || msg["function_call"] != nil || msg["refusal"] != nil
+}
+
+func (r *MarkupRepair) repairResponse(resp map[string]any) {
+	choices, _ := resp["choices"].([]any)
+	if !r.Enabled() || len(choices) != 1 {
+		return
 	}
 	for _, ci := range choices {
 		c, ok := ci.(map[string]any)
@@ -538,7 +500,7 @@ func RepairAggregatedResponse(resp map[string]any, allowed map[string]bool, allo
 		if !ok {
 			continue
 		}
-		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+		if excludesMarkup(msg) {
 			continue
 		}
 		if fr, _ := c["finish_reason"].(string); fr != "stop" {
@@ -548,19 +510,33 @@ func RepairAggregatedResponse(resp map[string]any, allowed map[string]bool, allo
 		if text == "" || !strings.Contains(text, markupPipe) {
 			continue
 		}
-		emit, calls := r.Feed(text)
-		emit += r.Flush()
+		emit, calls := r.complete(text)
 		if len(calls) == 0 {
-			// 没还原出调用就不动 content：非流式没有救援层，剪掉残片只会把「两行乱码」
-			// 换成「空答复」，两者对客户端都是坏消息（issue #346 只覆盖流式）。
-			// shortcut: 非流式不剪闭标签残片，等到有人在非流式客户端上撞见再加。
 			continue
 		}
 		msg["content"] = emit
 		msg["tool_calls"] = markupMessageToolCalls(calls)
 		c["finish_reason"] = "tool_calls"
 	}
-	return r
+}
+
+// complete 只在显式 stop 后调用。整批验证，示例、残片或混入未授权块时原样返回。
+func (r *MarkupRepair) complete(text string) (string, []MarkupCall) {
+	if len(text) > markupMaxBlockBytes {
+		return text, nil
+	}
+	trial := NewMarkupRepair(r.allowed, false)
+	emit, calls := trial.Feed(text)
+	emit += trial.Flush()
+	r.seen += trial.seen
+	r.orphan += trial.orphan
+	if len(calls) == 0 || trial.rejected != 0 || trial.residue != 0 || (r.SingleCall && len(calls) > 1) ||
+		strings.Contains(emit, "<"+markupPipe) || strings.Contains(emit, "</"+markupPipe) || strings.Contains(emit, "`") || strings.Contains(emit, "~~~") {
+		r.rejected += trial.seen
+		return text, nil
+	}
+	r.converted += len(calls)
+	return emit, calls
 }
 
 // markupMessageToolCalls 把还原出来的调用转成**非流式** message.tool_calls 数组。

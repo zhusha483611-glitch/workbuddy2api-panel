@@ -1068,7 +1068,8 @@ type Client struct {
 	// modelMaxOut 缓存各模型输出上限（maxOutputTokens，随模型目录刷新）。
 	// 供出站请求体补默认 max_tokens：上游对缺失限额的请求套保守默认（实测
 	// 32000），Codex 等不发限额的客户端写大文件会被无声截断。与 efforts 共用锁。
-	modelMaxOut map[string]map[string]int64
+	modelMaxOut  map[string]map[string]int64
+	capabilities map[string]map[string]ModelInfo // 与上限快照同时替换；按完整版本 ID 精确查找
 	// exclusive 该域里「免费号调不通」的模型（modelTiers 的 accessMode=exclusive）。
 	// 与 modelRates 同口径：目录刷新即整体替换，共用锁。
 	exclusive map[string]map[string]bool
@@ -2107,8 +2108,10 @@ type ModelInfo struct {
 	// SupportsImagesSet 上游是否**显式**给过 supportsImages。缺失与显式 false 必须分开：
 	// 缺失 = 上游没声明这项能力（多为非对话/旁路模型），据此断言「不支持图片」是编造
 	// 能力事实，gateway_hint 只能退中性文案（见 hint.go）。
-	SupportsImagesSet bool
-	MaxAllowedSize    int64 // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
+	SupportsImagesSet    bool
+	SupportsReasoningSet bool
+	SupportsToolCallSet  bool
+	MaxAllowedSize       int64 // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
 	// GenerationKind 媒体生成类型（"image"/"video"），仅由旁路留存设置（见 images.go）：
 	// 这批模型被 nonChatModel 剔出对话列表，靠它单列到 /v1/models 与面板。
 	GenerationKind string
@@ -2151,8 +2154,8 @@ type dynModelEntry struct {
 	MaxAllowedSize  int64    `json:"maxAllowedSize"`
 	Disabled        bool     `json:"disabled"`
 	SupportsImages  *bool    `json:"supportsImages"`
-	SupportsReason  bool     `json:"supportsReasoning"`
-	SupportsTool    bool     `json:"supportsToolCall"`
+	SupportsReason  *bool    `json:"supportsReasoning"`
+	SupportsTool    *bool    `json:"supportsToolCall"`
 	OnlyReasoning   bool     `json:"onlyReasoning"`
 	// ContextWindow contextWindow 段（5.9.3 新增）：defaultLength + supportedLengths。
 	// 指针形态区分「上游没给」与「给了空数组」——前者不输出，后者同样不该编造档位。
@@ -2191,26 +2194,28 @@ func (m dynModelEntry) modelInfo() ModelInfo {
 		}
 	}
 	return ModelInfo{
-		ID:                 m.ID,
-		Name:               m.Name,
-		ContextWindow:      m.MaxInputTokens,
-		MaxTokens:          m.MaxOutputTokens,
-		Efforts:            m.Reasoning.SupportedEfforts,
-		DefaultEffort:      def,
-		SupportsImages:     m.SupportsImages != nil && *m.SupportsImages,
-		SupportsImagesSet:  m.SupportsImages != nil,
-		Description:        m.Description,
-		Credits:            m.Credits,
-		Tags:               m.Tags,
-		Vendor:             m.Vendor,
-		IsDefault:          m.IsDefault,
-		SupportsReasoning:  m.SupportsReason,
-		SupportsToolCall:   m.SupportsTool,
-		OnlyReasoning:      m.OnlyReasoning,
-		MaxAllowedSize:     m.MaxAllowedSize,
-		CanDisableThinking: m.Reasoning.CanDisableThinking,
-		ReasoningEffort:    m.Reasoning.Effort,
-		ReasoningSummary:   m.Reasoning.Summary,
+		ID:                   m.ID,
+		Name:                 m.Name,
+		ContextWindow:        m.MaxInputTokens,
+		MaxTokens:            m.MaxOutputTokens,
+		Efforts:              m.Reasoning.SupportedEfforts,
+		DefaultEffort:        def,
+		SupportsImages:       m.SupportsImages != nil && *m.SupportsImages,
+		SupportsImagesSet:    m.SupportsImages != nil,
+		Description:          m.Description,
+		Credits:              m.Credits,
+		Tags:                 m.Tags,
+		Vendor:               m.Vendor,
+		IsDefault:            m.IsDefault,
+		SupportsReasoning:    m.SupportsReason != nil && *m.SupportsReason,
+		SupportsReasoningSet: m.SupportsReason != nil,
+		SupportsToolCall:     m.SupportsTool != nil && *m.SupportsTool,
+		SupportsToolCallSet:  m.SupportsTool != nil,
+		OnlyReasoning:        m.OnlyReasoning,
+		MaxAllowedSize:       m.MaxAllowedSize,
+		CanDisableThinking:   m.Reasoning.CanDisableThinking,
+		ReasoningEffort:      m.Reasoning.Effort,
+		ReasoningSummary:     m.Reasoning.Summary,
 
 		ContextWindowDefault:   cwDefault,
 		ContextWindowSupported: cwSupported,
@@ -2837,8 +2842,13 @@ func (c *Client) PaidUser(uid string) (paid, known bool) {
 // 与 modelRates 同口径：目录刷新即整体替换，空快照 = 该域无可用上限（不补默认）。
 func (c *Client) storeModelMaxOut(realm string, infos []ModelInfo) {
 	m := make(map[string]int64, len(infos))
+	caps := make(map[string]ModelInfo, len(infos))
 	for _, mi := range infos {
-		if mi.ID != "" && mi.MaxTokens > 0 {
+		if mi.ID == "" {
+			continue
+		}
+		caps[mi.ID] = mi
+		if mi.MaxTokens > 0 {
 			m[mi.ID] = mi.MaxTokens
 		}
 	}
@@ -2848,6 +2858,18 @@ func (c *Client) storeModelMaxOut(realm string, infos []ModelInfo) {
 		c.modelMaxOut = make(map[string]map[string]int64)
 	}
 	c.modelMaxOut[realmKey(realm)] = m
+	if c.capabilities == nil {
+		c.capabilities = make(map[string]map[string]ModelInfo)
+	}
+	c.capabilities[realmKey(realm)] = caps
+}
+
+// ModelCapabilities 只查本域已加载的目录，不触发探测或按模型家族猜测。切片只读。
+func (c *Client) ModelCapabilities(realm, model string) (ModelInfo, bool) {
+	c.effortsMu.RLock()
+	defer c.effortsMu.RUnlock()
+	mi, ok := c.capabilities[realmKey(realm)][model]
+	return mi, ok
 }
 
 // StoreModelMaxOutForTest 跨包测试钩子：直接写入某域的模型输出上限快照（真实路径由

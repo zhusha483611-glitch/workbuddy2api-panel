@@ -585,11 +585,11 @@ func enrichModelInfos(base []ModelInfo, sources ...[]ModelInfo) []ModelInfo {
 		if !mi.SupportsImagesSet && extra.SupportsImagesSet {
 			mi.SupportsImages, mi.SupportsImagesSet = extra.SupportsImages, true
 		}
-		if !mi.SupportsReasoning {
-			mi.SupportsReasoning = extra.SupportsReasoning
+		if !mi.SupportsReasoningSet && !mi.SupportsReasoning {
+			mi.SupportsReasoning, mi.SupportsReasoningSet = extra.SupportsReasoning, extra.SupportsReasoningSet
 		}
-		if !mi.SupportsToolCall {
-			mi.SupportsToolCall = extra.SupportsToolCall
+		if !mi.SupportsToolCallSet && !mi.SupportsToolCall {
+			mi.SupportsToolCall, mi.SupportsToolCallSet = extra.SupportsToolCall, extra.SupportsToolCallSet
 		}
 		if !mi.OnlyReasoning {
 			mi.OnlyReasoning = extra.OnlyReasoning
@@ -913,7 +913,8 @@ func parseGlobalModelLoose(obj map[string]any) (ModelInfo, bool) {
 		MaxTokens:      num("maxOutputTokens", "maxTokens"),
 		MaxAllowedSize: num("maxAllowedSize"),
 	}
-	mi.SupportsReasoning, _ = obj["supportsReasoning"].(bool)
+	mi.SupportsReasoning, mi.SupportsReasoningSet = obj["supportsReasoning"].(bool)
+	mi.SupportsToolCall, mi.SupportsToolCallSet = obj["supportsToolCall"].(bool)
 	// ok 必须保留：上游「没声明 supportsImages」与「显式声明 false」是两件事。此前
 	// 丢掉 ok 把两者都折成 false，于是 11133 的 gateway_hint 会对目录里根本没声明
 	// 图片能力的模型断言「不支持图片」（本仓实测 /v1/models 52 个模型 0 个 false，

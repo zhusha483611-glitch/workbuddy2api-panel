@@ -76,13 +76,13 @@
 | B4 | DONE | G1 | payload | U/client、payload、sanitize、主代理 B4 接线 S/handler（仅去除入站 BOM）：检查第二次 global 兜底、角色归一和消息/工具文本处理 | 两域 system 缺失、多条、developer、普通身份文本均不静默改变语义；脱敏和边界校验有效。U | a412edb;U 两次及 server 通过;复核通过 |
 | B5 | DONE | B1,B2,B3 | handler | S/handler：接通真流、伪流、同步三条分支；关闭未授权的空答换号、关思考重发和浏览器重发 | 三路径正常 stop/length/仅推理不二次生成，保留客户端取消、首帧错误、账单和租约释放。S | a45f79f;S 两次通过;复核通过;a45f79f |
 | G2 | DONE | B4,B5 | main | 主代理：补齐 A1 的 Native 与显式增强对照，复核原有续写、计费和提示词测试 | 16 场景连续跑 3 次，核对真实出站消息与调用数；不能删反例或靠全局测试默认开启增强。S U | ec98243;矩阵×3、S U 两次通过;主审通过 |
-| C1 | TODO | G2 | payload | U/payload、thinking、effort_policy、output_budget、payload_extras：按模式隔离思考注入、档位降级和预算抬升 | 缺省、显式 off、档位、预算别名、采样、stop、summary、超限分别测；不支持时不静默改值。U | - |
-| C2 | TODO | G2 | pairing | U/tool_pairing、reasoning_mirror、empty_text_part：识别无损修复与有损历史 | 合法多轮/并行结果不丢不乱；孤儿、重复 ID、缺失字段不可恢复时明确报错，不伪造推理。U | - |
-| C3 | TODO | G2 | handler | S/handler、shape、U/aftertools：禁止静默丢图、插空 assistant 及历史修复记忆跨模式生效 | 超体积给 413；重复图、工具后 user、旧记忆、11153 失败不改写历史重试。S U | - |
-| C4 | TODO | G2 | meta | U/conv_fields、cache_key、`internal/session`：区分实际用户轮次与内部事件 | 合成内容不标 `startsNewUserRequest`；真实轮次、原缓存键、稳定前缀和会话隔离均保留。U | - |
-| C5 | TODO | G2 | responses | S/responses 入站和续链：instructions、agent_message、孤儿回执、工具图、摘要与多模态来源 | 不把数据升级为 user/system 指令；可表达则保留，不可表达则拒绝；续链、取消、不存储路径正确。S | - |
-| C6 | TODO | G2 | messages | S/messages 入站：system blocks、tool_result、图片、文档、thinking 和结构化输出 | 工具结果与真实用户补充不混淆；不插入不可用工具的 system 说明；不丢参数或数据。S | - |
-| G3 | TODO | C1,C2,C3,C4,C5,C6 | main | 主代理：接通 U/payload 历史校验、`trimHistory` 门禁、来源元数据及适配错误出口 | 对比三协议转换后再出站的语义；整轮超限不裁剪，早期拒绝不消耗工具预算；补热路径解析次数回归。S U | - |
+| C1 | DONE | G2 | payload | U/payload、thinking、effort_policy、output_budget、payload_extras：按模式隔离思考注入、档位降级和预算抬升 | 缺省、显式 off、档位、预算别名、采样、stop、summary、超限分别测；不支持时不静默改值。U | 3115fe8;U 两次及 S 定向通过;复核通过 |
+| C2 | DONE | G2 | pairing | U/tool_pairing、reasoning_mirror、empty_text_part：识别无损修复与有损历史 | 合法多轮/并行结果不丢不乱；孤儿、重复 ID、缺失字段不可恢复时明确报错，不伪造推理。U | 87b7b1e;U 两次通过;复核通过，G3 接线 |
+| C3 | DONE | G2 | handler | S/handler、shape、U/aftertools：禁止静默丢图、插空 assistant 及历史修复记忆跨模式生效 | 超体积给 413；重复图、工具后 user、旧记忆、11153 失败不改写历史重试。S U | f92c10e;S U 两次通过;复核通过 |
+| C4 | DONE | G2 | meta | U/conv_fields、cache_key、`internal/session`，主代理接线 S/continue、browser_complete、fidelity_test、U/payload_extras（仅来源标记）：区分实际用户轮次与内部事件 | 合成内容不标 `startsNewUserRequest`；真实轮次、原缓存键、稳定前缀和会话隔离均保留。U | c3f9389;U 两次及 S 定向通过;复核通过 |
+| C5 | DONE | G2 | responses | S/responses 入站和续链，主代理接线 U/tool_pairing（只导出 C2 校验供协议适配器复用）：instructions、agent_message、孤儿回执、工具图、摘要与多模态来源 | 不把数据升级为 user/system 指令；可表达则保留，不可表达则拒绝；续链、取消、不存储路径正确。S | 09a9a5b;S U 两次通过;复核通过 |
+| C6 | DONE | G2 | messages | S/messages 入站，主代理删除 S/responses 共享图片占位常量：system blocks、tool_result、图片、文档、thinking 和结构化输出 | 工具结果与真实用户补充不混淆；不插入不可用工具的 system 说明；不丢参数或数据。S | 599dd50;S 两次通过;复核通过 |
+| G3 | DONE | C1,C2,C3,C4,C5,C6 | main | 主代理：接通 U/payload 历史校验、`trimHistory` 门禁、来源元数据及适配错误出口；S/handler、messages、responses、searchtool、imagetool 统一准入、域和轮次来源 | 对比三协议转换后再出站的语义；整轮超限不裁剪，早期拒绝不消耗工具预算；补热路径解析次数回归。S U | 8e2bbca;返工后 S U 两次通过;主审通过 |
 | D1 | TODO | G3 | payload | U/payload、kimi_tools：规范原生工具定义、选择策略、并发限制、Schema 转换 | `none/auto/required/指定工具`、嵌套和递归 Schema、参数精度；不以文本模拟缺失能力。U | - |
 | D2 | TODO | G3 | handler | S/handler、U/dsml、sse：限制正文转工具与终态改写 | Native 普通 JSON/XML/代码示例保持正文；显式兼容仅处理已验证格式和已声明工具，三路径一致。S U | - |
 | D3 | TODO | G3 | search | S/searchtool：托管探测与执行边界，保留真实 assistant 调用和配对 tool 结果 | 禁用、none、未声明均零探测；多轮、并行、失败与取消有配对结果或错误；最终不注入 user 指令。S | - |
@@ -178,3 +178,10 @@ go build ./...
 - B4 / a861afd → a412edb / TestFidelityChatRoles 先复现两域改写；出站保留角色、身份句及工具描述，主动脱敏仍生效，保护开启时隐私元数据拒绝发送。server 初跑 TestChatValidJSONStillForwarded 失败，主代理接线只去入站 BOM，未改断言。反例 ×3、U + server 及集成后 U 通过。无 system / developer 能否被真实上游接受未验证，不代改。
 - B5 / a412edb → a45f79f / TestFidelityResponsePaths 先复现 5 项伪流/同步错误，空流、伪流首帧拒绝也会二次生成。改为共享聚合错误出口，断流原换号测试改验同场景 502 且无第二跳；显式预算下限、保活、账单和租约复核，定向 ×3、S 合入前后通过。
 - G2 / a45f79f → ec98243 / 恢复时工作树干净，主代理串行。先复现 enhanced/none、none_object 均生成两次。对照 Native 与显式增强 16 项及对象禁令 ×3，逐跳消息、工具参数、正文、终态、回放通过；续写/账单/提示词定向 ×3、S U 合入前后通过。独立二审三条返回路径均用请求副本，不改共享策略。托管入口及正文解析仍待 D 阶段。
+- C1 / 866c362 → 3115fe8 / TestFidelityParameters 先复现 13 例，补修增强重发从原 body 重建时的预算别名冲突。参数及重发别名 ×3，U 合入前后、S 的 Fidelity/Continue/Budget/Starved/ChatNarration 通过。复核未知模型透传、已知不支持档位和限额失败，保留独立后台路径。
+- C2 / 3115fe8 → 87b7b1e / TestFidelityHistory 14 例 ×3、U 合入前后通过。二审检查跨批 ID、并行反序结果、空段、历史参数、原文不变。只加只读校验，按分工由 G3 接入并隔离旧镜像、回填及删除路径。
+- C3 / 87b7b1e → f92c10e / TestFidelityShape、ChatAfterTools 先复现重复图消失、越限仍发出和 11153 改写重试；修复后带 Shape/HasImage 定向 ×3、S U 合入前后通过。查 11153 记忆只剩测试引用，旧 Shape 字节/张数配置超限均返回 413，保留状态键。
+- C4 / f92c10e → c3f9389 / TestFidelityTurnOrigin 和 6 个增强换段先复现轮次漂移，修复后来源、缓存、矩阵定向 ×3，U 合入前后及 S 定向通过。主代理复核两处续写来源均用明确 false，真实文本前缀不作内部标记；不改缓存算法。
+- C5 / c3f9389 → 09a9a5b / 恢复后补反例发现带 ID 孤儿回执、畸形摘要、在途及已取消记录仍会回放；复用 C2 校验、拒绝无法保持来源的内容，显式 store:false 续链只读。Responses/FidelityResponses/FidelityHistory ×3，独立复核 13 项、S U 合入前后通过。托管权限及回程另属 D 阶段。
+- C6 / 09a9a5b → 599dd50 / TestFidelityMessages 先复现 14 个错误放行及出站丢参。保留 system 文本块、真实用户补充、原始思考预算、无签名思考、工具大整数；文档、签名、错误标记等无等价通道时拒绝，不注入说明。定向 28 项 ×3，复核 10 项及 S 合入前后通过。
+- G3 / 599dd50 → 8e2bbca / 恢复既有工作树补丁；本轮可用 pi 子进程。两名只读子代理并审，主代理用 TestFidelityHostedRoute 复现 4 例：降级遇 hold 仍检索、探测路由域错误、搜索与出图误开新轮。接线返工后独立复核通过；输入门禁、轮次、超限、路由定向 ×3，S U 合入前后通过。D3/D4 继续用真实 assistant/tool 对替代旧提示，不依赖来源标记充当授权。

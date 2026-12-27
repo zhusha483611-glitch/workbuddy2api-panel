@@ -1,16 +1,16 @@
 // messages.go Anthropic Messages 入站：POST /v1/messages 与 /messages ↔ 现有 chatCompletions。
-// ponytail: 不存会话；客户端每轮带全量 messages。上游 reasoning_content 无 signature，
-// 作为 thinking 块下发展示；客户端回传的 thinking 块丢弃（不触发签名校验）。
-// top_k / cache_control / context_management / betas / count_tokens 上游 chat 没有对应物，丢掉。
+// 不存会话；客户端每轮带全量 messages。无签名 thinking 对应 reasoning_content，
+// 不能保持来源或签名的内容在执行托管工具之前拒绝。
 // output_config.format=json_schema 映射为 response_format，schema 原样保留并补 name/strict。
 // 服务端工具：web_search 有网关侧执行器（见 searchtool.go，探测→检索→结果注入）；
-// 其余（code_execution / bash_* …）没有执行器，丢掉并在 system 里写明。
+// 其余（code_execution / bash_* …）没有执行器，明确拒绝。
 // usage 语义对齐 relaykit：input_tokens 不含缓存读/写（Claude 口径），截断映射 refusal。
 package server
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -166,14 +166,14 @@ func writeAnthropicError(w http.ResponseWriter, status int, typ, msg string) {
 
 // responseFormatFromMessages 把 Anthropic 结构化输出 output_config.format
 // 映射成上游 chat 的 response_format。Anthropic 的格式是 {type:"json_schema",schema:...}，
-// 没有 name/strict；这里补齐 OpenAI 形状，其余 output_config 字段仍按原逻辑丢弃。
+// 没有 name/strict；这里补齐 OpenAI 形状。
 func responseFormatFromMessages(obj map[string]any) map[string]any {
 	oc, _ := obj["output_config"].(map[string]any)
 	if oc == nil {
 		return nil
 	}
 	f, _ := oc["format"].(map[string]any)
-	if f == nil || asString(f["type"]) != "json_schema" {
+	if len(f) != 2 || f["type"] != "json_schema" {
 		return nil
 	}
 	schema, ok := f["schema"].(map[string]any)
@@ -192,19 +192,30 @@ func responseFormatFromMessages(obj map[string]any) map[string]any {
 
 func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 	var obj map[string]any
-	if err := json.Unmarshal(src, &obj); err != nil {
-		return nil, nil, err
+	dec := json.NewDecoder(bytes.NewReader(src))
+	dec.UseNumber() // tool_use.input may contain IDs larger than 2^53.
+	if err := dec.Decode(&obj); err != nil || len(bytes.TrimSpace(src[dec.InputOffset():])) != 0 {
+		return nil, nil, errors.New("invalid messages request")
 	}
 	out := map[string]any{}
-	for _, k := range []string{"model", "stream", "temperature", "top_p", "max_tokens"} {
-		if v, ok := obj[k]; ok {
+	for k, v := range obj {
+		switch k {
+		case "model", "stream", "temperature", "top_p", "top_k", "max_tokens", "thinking", "cache_control":
 			out[k] = v
+		case "stop_sequences", "metadata", "tool_choice", "tools", "output_config", "system", "messages":
+			// Mapped below.
+		default:
+			return nil, nil, errors.New("unsupported Messages option")
 		}
 	}
 	if v, ok := obj["stop_sequences"]; ok {
 		out["stop"] = v
 	}
-	if md, ok := obj["metadata"].(map[string]any); ok {
+	if obj["metadata"] != nil {
+		md, ok := obj["metadata"].(map[string]any)
+		if !ok || len(md) > 1 || (len(md) == 1 && md["user_id"] == nil) {
+			return nil, nil, errors.New("unsupported metadata")
+		}
 		if u, ok := md["user_id"]; ok {
 			out["user"] = u
 		}
@@ -213,37 +224,103 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 	case string:
 		out["tool_choice"] = tc
 	case map[string]any:
-		if c, ok := mapAnthropicToolChoice(tc); ok {
-			out["tool_choice"] = c
+		c, ok := mapAnthropicToolChoice(tc)
+		if !ok {
+			return nil, nil, errors.New("invalid tool_choice")
 		}
-		if dis, ok := tc["disable_parallel_tool_use"].(bool); ok && dis {
-			out["parallel_tool_calls"] = false
+		out["tool_choice"] = c
+		if dis, ok := tc["disable_parallel_tool_use"].(bool); ok {
+			out["parallel_tool_calls"] = !dis
+		} else if tc["disable_parallel_tool_use"] != nil {
+			return nil, nil, errors.New("invalid disable_parallel_tool_use")
 		}
+	case nil:
+	default:
+		return nil, nil, errors.New("invalid tool_choice")
 	}
 	var tools []any
 	var skipped []string
 	var srv []serverSearchTool
 	if raw, ok := obj["tools"].([]any); ok {
 		tools, skipped, srv = anthropicTools(raw)
+		if len(skipped) > 0 || len(tools)+len(srv) != len(raw) {
+			return nil, nil, errors.New("unsupported tool declaration")
+		}
 		if len(tools) > 0 {
 			out["tools"] = tools
 		}
+	} else if obj["tools"] != nil {
+		return nil, nil, errors.New("tools must be an array")
 	}
-	if e := effortFromMessages(obj); e != "" {
-		out["reasoning_effort"] = e
+	th, _ := obj["thinking"].(map[string]any)
+	if obj["thinking"] != nil && th == nil {
+		return nil, nil, errors.New("thinking must be an object")
 	}
-	if rf := responseFormatFromMessages(obj); rf != nil {
-		out["response_format"] = rf
+	if obj["output_config"] != nil {
+		config, ok := obj["output_config"].(map[string]any)
+		if !ok {
+			return nil, nil, errors.New("invalid output_config")
+		}
+		for key, v := range config {
+			switch key {
+			case "effort":
+				effort, ok := v.(string)
+				if !ok || effort == "" || th["type"] == "disabled" {
+					return nil, nil, errors.New("invalid or conflicting effort")
+				}
+				out["reasoning_effort"] = effort
+			case "format":
+				rf := responseFormatFromMessages(obj)
+				if rf == nil {
+					return nil, nil, errors.New("unsupported output_config.format")
+				}
+				out["response_format"] = rf
+			default:
+				return nil, nil, errors.New("unsupported output_config option")
+			}
+		}
 	}
 	msgs := []any{}
-	if sys := systemText(obj["system"]); sys != "" {
+	if sys := obj["system"]; sys != nil {
+		switch s := sys.(type) {
+		case string:
+		case []any:
+			for _, block := range s {
+				m, _ := block.(map[string]any)
+				if _, ok := m["text"].(string); !ok || m["type"] != "text" {
+					return nil, nil, errors.New("expected system text blocks")
+				}
+			}
+		default:
+			return nil, nil, errors.New("invalid system")
+		}
 		msgs = append(msgs, map[string]any{"role": "system", "content": sys})
 	}
-	if note := skippedToolsNote(skipped); note != "" {
-		msgs = append(msgs, map[string]any{"role": "system", "content": note})
+	in, ok := obj["messages"].([]any)
+	if !ok || len(in) == 0 {
+		return nil, nil, errors.New("messages must be a non-empty array")
 	}
-	if in, ok := obj["messages"].([]any); ok {
-		msgs = append(msgs, convertAnthropicMessages(in)...)
+	for _, raw := range in {
+		m, _ := raw.(map[string]any)
+		role, _ := m["role"].(string)
+		if len(m) != 2 || (role != "user" && role != "assistant") {
+			return nil, nil, errors.New("invalid message role")
+		}
+		switch c := m["content"].(type) {
+		case string:
+			msgs = append(msgs, map[string]any{"role": role, "content": c})
+		case []any:
+			converted := blocksToMessages(role, c)
+			if len(converted) == 0 {
+				return nil, nil, errors.New("unsupported or misplaced message block")
+			}
+			msgs = append(msgs, converted...)
+		default:
+			return nil, nil, errors.New("invalid message content")
+		}
+	}
+	if !upstream.ValidChatHistory(msgs) {
+		return nil, nil, errors.New("invalid message history")
 	}
 	out["messages"] = msgs
 	b, err := json.Marshal(out)
@@ -251,75 +328,6 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 		return nil, nil, err
 	}
 	return b, srv, nil
-}
-
-// effortFromMessages 把 Messages 的思考档收成上游已有的 reasoning_effort。
-// output_config.effort 优先；旧式 budget_tokens 按 Hermes 的档位表折回。
-// adaptive / enabled 没带档位时不发明档位，交给上游默认。disabled 显式 none。
-func effortFromMessages(obj map[string]any) string {
-	if oc, ok := obj["output_config"].(map[string]any); ok {
-		if e := asString(oc["effort"]); e != "" {
-			return e
-		}
-	}
-	th, _ := obj["thinking"].(map[string]any)
-	if th == nil {
-		return ""
-	}
-	switch strings.ToLower(asString(th["type"])) {
-	case "disabled":
-		return "none"
-	case "enabled":
-		n, ok := th["budget_tokens"].(float64)
-		if !ok || n <= 0 {
-			return ""
-		}
-		switch {
-		case n >= 32000:
-			return "xhigh"
-		case n >= 16000:
-			return "high"
-		case n >= 8000:
-			return "medium"
-		default:
-			return "low"
-		}
-	default:
-		return ""
-	}
-}
-
-func skippedToolsNote(names []string) string {
-	if len(names) == 0 {
-		return ""
-	}
-	return "These Anthropic server tools are not available here: " + strings.Join(names, ", ") + ". Do not call them."
-}
-
-func systemText(v any) string {
-	switch t := v.(type) {
-	case string:
-		return t
-	case []any:
-		var b strings.Builder
-		for i, p := range t {
-			m, ok := p.(map[string]any)
-			if !ok {
-				continue
-			}
-			text := asString(m["text"])
-			if text == "" {
-				continue
-			}
-			if i > 0 && b.Len() > 0 {
-				b.WriteByte('\n')
-			}
-			b.WriteString(text)
-		}
-		return b.String()
-	default:
-		return ""
-	}
 }
 
 func mapAnthropicToolChoice(m map[string]any) (any, bool) {
@@ -331,14 +339,15 @@ func mapAnthropicToolChoice(m map[string]any) (any, bool) {
 	case "none":
 		return "none", true
 	case "tool":
-		return map[string]any{"type": "function", "function": map[string]any{"name": asString(m["name"])}}, true
+		name, ok := m["name"].(string)
+		return map[string]any{"type": "function", "function": map[string]any{"name": name}}, ok && strings.TrimSpace(name) != ""
 	default:
 		return nil, false
 	}
 }
 
 // anthropicTools 分三类：客户端自己执行的工具保留、本网关有执行器的服务端工具交给
-// 探测阶段（见 searchtool.go）、其余服务端工具返回名字供 system 说明。
+// 探测阶段（见 searchtool.go）、其余服务端工具返回名字供入口拒绝。
 // 带 input_schema 的（含 type=custom / 缺 type）原样变成 function。
 func anthropicTools(tools []any) (out []any, skipped []string, srv []serverSearchTool) {
 	out = make([]any, 0, len(tools))
@@ -364,6 +373,9 @@ func anthropicTools(tools []any) (out []any, skipped []string, srv []serverSearc
 		fn := map[string]any{"name": asString(m["name"])}
 		if d, ok := m["description"]; ok {
 			fn["description"] = d
+		}
+		if strict, ok := m["strict"]; ok {
+			fn["strict"] = strict
 		}
 		fn["parameters"] = m["input_schema"]
 		out = append(out, map[string]any{"type": "function", "function": fn})
@@ -391,252 +403,112 @@ func toolLabel(m map[string]any) string {
 	return asString(m["type"])
 }
 
-func convertAnthropicMessages(in []any) []any {
-	var out, toolImgs []any
-	// 工具结果里的图片另起一条 user 消息（Chat 的 tool 消息不许带图），且必须等
-	// 这批工具结果全部落地 —— 插在 assistant.tool_calls 与它的 tool 消息之间会
-	// 打断配对（并行工具调用判 11148）。
-	flushImgs := func() {
-		if len(toolImgs) == 0 {
-			return
-		}
-		out = append(out, map[string]any{
-			"role":    "user",
-			"content": append([]any{map[string]any{"type": "text", "text": toolImagePlaceholder}}, toolImgs...),
-		})
-		toolImgs = nil
-	}
-	for _, it := range in {
-		m, ok := it.(map[string]any)
-		if !ok {
-			continue
-		}
-		role := asString(m["role"])
-		if role == "" {
-			role = "user"
-		}
-		if blocks, isBlocks := m["content"].([]any); !isBlocks || !hasToolResult(blocks) {
-			flushImgs()
-		}
-		switch c := m["content"].(type) {
-		case string:
-			out = append(out, map[string]any{"role": role, "content": c})
-		case []any:
-			msgs, imgs := blocksToMessages(role, c)
-			out = append(out, msgs...)
-			toolImgs = append(toolImgs, imgs...)
-		default:
-			if s := asString(m["content"]); s != "" {
-				out = append(out, map[string]any{"role": role, "content": s})
+// tool_result 只能出现在真实用户补充之前；不能把工具内容移进 user。
+func blocksToMessages(role string, blocks []any) []any {
+	var calls, results, parts []any
+	msg := map[string]any{"role": role, "content": ""}
+	for _, b := range blocks {
+		m, _ := b.(map[string]any)
+		switch m["type"] {
+		case "thinking":
+			text, ok := m["thinking"].(string)
+			if role != "assistant" || !ok || len(m) != 2 || len(parts)+len(calls) != 0 || msg["reasoning_content"] != nil {
+				return nil
 			}
-		}
-	}
-	flushImgs()
-	return out
-}
-
-// hasToolResult 本条消息是否含 tool_result 块（图片消息要等这类消息处理完再落地）。
-func hasToolResult(blocks []any) bool {
-	for _, b := range blocks {
-		if m, ok := b.(map[string]any); ok && asString(m["type"]) == "tool_result" {
-			return true
-		}
-	}
-	return false
-}
-
-func blocksToMessages(role string, blocks []any) (msgs []any, imgs []any) {
-	var toolCalls, toolMsgs, parts []any
-	var texts []string
-	hasNonText := false
-	for _, b := range blocks {
-		m, ok := b.(map[string]any)
-		if !ok {
-			continue
-		}
-		switch asString(m["type"]) {
-		case "thinking", "redacted_thinking":
-			continue
-		case "tool_use", "server_tool_use":
-			toolCalls = append(toolCalls, map[string]any{
-				"id":   asString(m["id"]),
-				"type": "function",
-				"function": map[string]any{
-					"name":      asString(m["name"]),
-					"arguments": mustJSON(m["input"]),
-				},
-			})
+			msg["reasoning_content"] = text
+		case "tool_use":
+			input, ok := m["input"].(map[string]any)
+			if role != "assistant" || !ok || len(m) != 4 {
+				return nil
+			}
+			args, err := json.Marshal(input)
+			if err != nil {
+				return nil
+			}
+			calls = append(calls, map[string]any{"id": m["id"], "type": "function", "function": map[string]any{"name": m["name"], "arguments": string(args)}})
 		case "tool_result":
-			txt, toolImgs := splitToolResultImages(m["content"])
-			if e, ok := m["is_error"].(bool); ok && e {
-				txt = "error: " + txt
+			if role != "user" || len(parts) > 0 || (len(m) != 3 && !(len(m) == 4 && m["is_error"] == false)) {
+				return nil
 			}
-			toolMsgs = append(toolMsgs, map[string]any{
-				"role":         "tool",
-				"tool_call_id": asString(m["tool_use_id"]),
-				"content":      txt,
-			})
-			imgs = append(imgs, toolImgs...)
+			text, ok := toolResultText(m["content"])
+			if !ok {
+				return nil
+			}
+			results = append(results, map[string]any{"role": "tool", "tool_call_id": m["tool_use_id"], "content": text})
 		case "image":
-			hasNonText = true
-			parts = append(parts, imagePart(m))
-		case "document":
-			hasNonText = true
-			parts = append(parts, map[string]any{"type": "text", "text": documentText(m)})
+			img := imagePart(m)
+			if role != "user" || img == nil {
+				return nil
+			}
+			parts = append(parts, img)
+		case "text":
+			if _, ok := m["text"].(string); !ok || len(calls) > 0 {
+				return nil
+			}
+			parts = append(parts, m)
 		default:
-			t := blockText(m)
-			texts = append(texts, t)
-			parts = append(parts, map[string]any{"type": "text", "text": t})
+			return nil
 		}
 	}
-	out := append([]any{}, toolMsgs...)
-	if len(toolCalls) == 0 && len(texts) == 0 && !hasNonText {
-		return out, imgs
+	if len(parts)+len(calls) == 0 && msg["reasoning_content"] == nil {
+		return results
 	}
-	msg := map[string]any{"role": role}
-	if len(toolCalls) > 0 {
-		msg["tool_calls"] = toolCalls
+	if len(calls) > 0 {
+		msg["tool_calls"] = calls
 	}
-	if hasNonText {
+	if len(parts) > 0 {
 		msg["content"] = parts
-	} else if len(texts) > 0 {
-		msg["content"] = strings.Join(texts, "")
-	} else {
-		msg["content"] = ""
+		if part := parts[0].(map[string]any); len(parts) == 1 && len(part) == 2 && part["type"] == "text" {
+			msg["content"] = part["text"]
+		}
 	}
-	return append(out, msg), imgs
+	return append(results, msg)
 }
 
-// splitToolResultImages 拆开 tool_result 的正文与图片。图片不能留在 tool 消息里
-// （Chat 的 tool 消息不许带图），也不能继续拼进正文 —— 拼进去等于把 base64 当正文
-// 分词：Claude Code 读截图、MCP 的截图类工具都把图放在 tool_result.content，
-// 模型其实看不到图，token 却按字符数涨。文本部分的取法与 contentToString 一致。
-func splitToolResultImages(v any) (string, []any) {
+func toolResultText(v any) (string, bool) {
+	if text, ok := v.(string); ok {
+		return text, true
+	}
 	blocks, ok := v.([]any)
 	if !ok {
-		return contentToString(v), nil
+		return "", false
 	}
-	var texts []string
-	var imgs []any
+	var buf strings.Builder
 	for _, b := range blocks {
-		m, ok := b.(map[string]any)
-		if !ok {
-			continue
+		m, _ := b.(map[string]any)
+		text, ok := m["text"].(string)
+		if !ok || m["type"] != "text" || len(m) != 2 {
+			return "", false
 		}
-		switch asString(m["type"]) {
-		case "image":
-			imgs = append(imgs, imagePart(m))
-		case "document":
-			texts = append(texts, documentText(m))
-		default:
-			texts = append(texts, blockText(m))
-		}
+		buf.WriteString(text)
 	}
-	return strings.Join(texts, ""), imgs
+	return buf.String(), true
 }
 
 func imagePart(m map[string]any) map[string]any {
-	url := ""
-	if src, ok := m["source"].(map[string]any); ok {
-		switch asString(src["type"]) {
-		case "base64":
-			url = "data:" + asString(src["media_type"]) + ";base64," + asString(src["data"])
-		default:
-			url = asString(src["url"])
-		}
-	}
-	return map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}}
-}
-
-func blockText(m map[string]any) string {
-	if t := asString(m["text"]); t != "" || m["text"] != nil {
-		return t
-	}
-	if t := asString(m["thinking"]); t != "" {
-		return t
-	}
-	if c, ok := m["content"]; ok {
-		return toolResultContent(c, nil)
-	}
-	return ""
-}
-
-func documentText(m map[string]any) string {
-	title := asString(m["title"])
 	src, _ := m["source"].(map[string]any)
-	var body string
-	if src != nil {
-		switch asString(src["type"]) {
-		case "text":
-			body = asString(src["data"])
-		case "content":
-			body = toolResultContent(src["content"], nil)
-		case "base64":
-			body = "[document " + asString(src["media_type"]) + " omitted]"
-		case "url":
-			body = asString(src["url"])
+	var url string
+	switch src["type"] {
+	case "base64":
+		media, _ := src["media_type"].(string)
+		data, _ := src["data"].(string)
+		if !strings.HasPrefix(media, "image/") || data == "" {
+			return nil
 		}
-	}
-	if title != "" {
-		return title + "\n" + body
-	}
-	return body
-}
-
-func toolResultContent(v any, isError any) string {
-	s := contentToString(v)
-	if b, ok := isError.(bool); ok && b {
-		return "error: " + s
-	}
-	return s
-}
-
-func contentToString(v any) string {
-	switch t := v.(type) {
-	case string:
-		return t
-	case []any:
-		var b strings.Builder
-		for _, p := range t {
-			m, ok := p.(map[string]any)
-			if !ok {
-				continue
-			}
-			switch asString(m["type"]) {
-			case "image":
-				img := imagePart(m)
-				if u, ok := img["image_url"].(map[string]any); ok {
-					b.WriteString(asString(u["url"]))
-				}
-			case "document":
-				b.WriteString(documentText(m))
-			default:
-				b.WriteString(blockText(m))
-			}
+		url = "data:" + media + ";base64," + data
+	case "url":
+		url, _ = src["url"].(string)
+		if url == "" {
+			return nil
 		}
-		return b.String()
-	case map[string]any:
-		if _, ok := t["type"]; ok {
-			return blockText(t)
-		}
-		return mustJSON(t)
 	default:
-		return asString(v)
+		return nil
 	}
-}
-
-func mustJSON(v any) string {
-	if v == nil {
-		return "{}"
+	part := map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}}
+	if cc, ok := m["cache_control"]; ok {
+		part["cache_control"] = cc
 	}
-	if s, ok := v.(string); ok {
-		return s
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return "{}"
-	}
-	return string(b)
+	return part
 }
 
 func chatCompletionToMessage(obj map[string]any) map[string]any {
@@ -653,7 +525,7 @@ func chatCompletionToMessage(obj map[string]any) map[string]any {
 	content := []any{}
 	if msg != nil {
 		// 上游 reasoning_content 无 signature，作为 thinking 块下发（Claude Code 展示用）；
-		// 客户端回传的 thinking 块在 blocksToMessages 里被丢弃，不会触发签名校验。
+		// 客户端回传时映射回原 reasoning_content。
 		rc, _ := msg["reasoning_content"].(string)
 		// reasoning parser 偶发把整段 CoT 当正文下发（issue #194）：正文里的
 		// <think:SUF>…</think:SUF> 归到同一个 thinking 块，别当正文发出去。
@@ -775,6 +647,10 @@ func anthropicUsage(v any) map[string]any {
 }
 
 func asNum(v any) float64 {
+	if n, ok := v.(json.Number); ok {
+		f, _ := n.Float64()
+		return f
+	}
 	f, _ := v.(float64)
 	return f
 }
@@ -1002,8 +878,7 @@ func (w *messagesWriter) handleChunk(obj map[string]any) error {
 	// 与 upstream/sse.go 的 mergeMessageFields 对齐。此前只认 delta，message
 	// 整帧被丢——上游一旦用非 delta 形态，正文与思考会一起消失（issue #194）。
 	emitFields := func(d map[string]any) error {
-		// 上游 reasoning_content → thinking 块（Claude Code 会展示）。无 signature：
-		// 客户端回传时被 blocksToMessages 丢掉，不会触发校验。
+		// 上游 reasoning_content → 无签名 thinking 块。
 		if rc, ok := d["reasoning_content"].(string); ok && rc != "" {
 			if err := w.emitThinking(rc); err != nil {
 				return err

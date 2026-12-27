@@ -359,10 +359,6 @@ const (
 	// customToolHint 追加进 custom 工具描述：告诉模型把原始载荷整段放进 input。
 	customToolHint = "This is a freeform tool: put the complete raw payload, verbatim, " +
 		"into the `input` string parameter. Do not wrap it in extra JSON."
-	// toolImagePlaceholder 工具结果里的图片被挪进合成 user 消息时带的占位正文：
-	// Chat 的 tool 消息不许带图（OpenAI 直接 400 "Image URLs are only allowed for
-	// messages with role 'user'"），图片只能另起一条 user 消息送。
-	toolImagePlaceholder = "[image from tool result]"
 )
 
 // expandNamespaceTools 把 namespace 工具组展开成扁平 function 列表。

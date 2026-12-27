@@ -25,7 +25,7 @@ func TestMessagesToChat(t *testing.T) {
 				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aaa"}}
 			]},
 			{"role":"assistant","content":[
-				{"type":"thinking","thinking":"secret","signature":"sig"},
+				{"type":"thinking","thinking":"trace"},
 				{"type":"text","text":"ok"},
 				{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"cmd":"ls"}}
 			]},
@@ -40,8 +40,7 @@ func TestMessagesToChat(t *testing.T) {
 		"top_k":5,
 		"metadata":{"user_id":"u"},
 		"thinking":{"type":"adaptive","display":"summarized"},
-		"output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object"}}},
-		"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}
+		"output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object"}}}
 		}`)
 	got, _, err := messagesToChat(src)
 	if err != nil {
@@ -51,8 +50,8 @@ func TestMessagesToChat(t *testing.T) {
 	if err := json.Unmarshal(got, &obj); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := obj["top_k"]; ok {
-		t.Fatal("top_k must be dropped")
+	if obj["top_k"] != float64(5) {
+		t.Fatal("top_k was lost")
 	}
 	if obj["max_tokens"] != float64(128) || obj["user"] != "u" {
 		t.Fatalf("scalars=%v", obj)
@@ -75,8 +74,8 @@ func TestMessagesToChat(t *testing.T) {
 	if obj["reasoning_effort"] != "high" {
 		t.Fatalf("effort=%v", obj["reasoning_effort"])
 	}
-	if _, ok := obj["thinking"]; ok {
-		t.Fatal("thinking must not be forwarded")
+	if th, _ := obj["thinking"].(map[string]any); th["type"] != "adaptive" || th["display"] != "summarized" {
+		t.Fatal("thinking settings lost")
 	}
 	if _, ok := obj["output_config"]; ok {
 		t.Fatal("output_config must not be forwarded")
@@ -99,7 +98,7 @@ func TestMessagesToChat(t *testing.T) {
 	if len(msgs) != 5 {
 		t.Fatalf("len=%d %#v", len(msgs), msgs)
 	}
-	if msgs[0].(map[string]any)["content"] != "sys-a\nsys-b" {
+	if parts := msgs[0].(map[string]any)["content"].([]any); len(parts) != 2 || parts[0].(map[string]any)["text"] != "sys-a" || parts[1].(map[string]any)["text"] != "sys-b" {
 		t.Fatalf("system=%v", msgs[0])
 	}
 	user := msgs[1].(map[string]any)
@@ -109,8 +108,8 @@ func TestMessagesToChat(t *testing.T) {
 		t.Fatalf("image=%v", img)
 	}
 	asst := msgs[2].(map[string]any)
-	if strings.Contains(mustJSON(asst), "secret") || strings.Contains(mustJSON(asst), "signature") {
-		t.Fatalf("thinking leaked: %v", asst)
+	if asst["reasoning_content"] != "trace" || asst["content"] != "ok" {
+		t.Fatalf("thinking or text changed: %v", asst)
 	}
 	tc := asst["tool_calls"].([]any)[0].(map[string]any)
 	if tc["id"] != "toolu_1" || tc["function"].(map[string]any)["arguments"] != `{"cmd":"ls"}` {
@@ -173,15 +172,8 @@ func TestMessagesToChatJSONSchemaDoesNotForwardInvalidInput(t *testing.T) {
 		`{"type":"json_schema","schema":null}`,
 	} {
 		got, _, err := messagesToChat([]byte(`{"model":"glm-5.2","output_config":{"format":` + format + `},"messages":[{"role":"user","content":"hi"}]}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var obj map[string]any
-		if err := json.Unmarshal(got, &obj); err != nil {
-			t.Fatal(err)
-		}
-		if _, exists := obj["response_format"]; exists {
-			t.Errorf("format %s was forwarded as %#v", format, obj["response_format"])
+		if err == nil || got != nil {
+			t.Errorf("unsupported format silently accepted: %s", format)
 		}
 	}
 }
@@ -215,53 +207,13 @@ func TestMessagesClientShapes(t *testing.T) {
 			]}
 		]
 	}`)
-	got, _, err := messagesToChat(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(got, &obj); err != nil {
-		t.Fatal(err)
-	}
-	if obj["model"] != "claude-opus-4-6" || obj["reasoning_effort"] != "medium" || obj["stream"] != true {
-		t.Fatalf("scalars=%v", obj)
-	}
-	if _, ok := obj["context_management"]; ok {
-		t.Fatal("context_management forwarded")
-	}
-	tools := obj["tools"].([]any)
-	if len(tools) != 1 || tools[0].(map[string]any)["function"].(map[string]any)["name"] != "Bash" {
-		t.Fatalf("tools=%v", tools)
-	}
-	msgs := obj["messages"].([]any)
-	if len(msgs) != 5 {
-		t.Fatalf("len=%d %#v", len(msgs), msgs)
-	}
-	if !strings.Contains(msgs[1].(map[string]any)["content"].(string), "bash") {
-		t.Fatalf("note=%v", msgs[1])
-	}
-	// web_search 有网关侧执行器（searchtool.go）：不再出现在「不可用」说明里
-	if strings.Contains(msgs[1].(map[string]any)["content"].(string), "web_search") {
-		t.Fatalf("note=%v", msgs[1])
-	}
-	user := msgs[2].(map[string]any)["content"].([]any)
-	if user[1].(map[string]any)["text"] != "note\nhello" {
-		t.Fatalf("doc=%v", user[1])
-	}
-	if user[2].(map[string]any)["text"] != "[document application/pdf omitted]" {
-		t.Fatalf("pdf=%v", user[2])
-	}
-	asst := msgs[3].(map[string]any)
-	if asst["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)["name"] != "web_search" {
-		t.Fatalf("server tool=%v", asst)
-	}
-	if msgs[4].(map[string]any)["content"] != "error: nope" {
-		t.Fatalf("result=%v", msgs[4])
+	if got, srv, err := messagesToChat(src); err == nil || got != nil || srv != nil {
+		t.Fatalf("unsupported client request must not trigger a probe or rewritten chat: %s", got)
 	}
 }
 
 func TestEffortFromBudget(t *testing.T) {
-	got, _, err := messagesToChat([]byte(`{"model":"m","thinking":{"type":"enabled","budget_tokens":16000},"messages":[]}`))
+	got, _, err := messagesToChat([]byte(`{"model":"m","thinking":{"type":"enabled","budget_tokens":16000},"messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,18 +221,12 @@ func TestEffortFromBudget(t *testing.T) {
 	if err := json.Unmarshal(got, &obj); err != nil {
 		t.Fatal(err)
 	}
-	if obj["reasoning_effort"] != "high" {
-		t.Fatalf("effort=%v", obj["reasoning_effort"])
+	if obj["reasoning_effort"] != nil || obj["thinking"].(map[string]any)["budget_tokens"] != float64(16000) {
+		t.Fatalf("budget changed: %v", obj)
 	}
-	got, _, err = messagesToChat([]byte(`{"model":"m","thinking":{"type":"disabled"},"output_config":{"effort":"low"},"messages":[]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(got, &obj); err != nil {
-		t.Fatal(err)
-	}
-	if obj["reasoning_effort"] != "low" {
-		t.Fatalf("effort wins=%v", obj["reasoning_effort"])
+	got, _, err = messagesToChat([]byte(`{"model":"m","thinking":{"type":"disabled"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`))
+	if err == nil || got != nil {
+		t.Fatalf("conflicting thinking options: %s", got)
 	}
 }
 
@@ -612,58 +558,22 @@ func TestMessagesEndpointNonStreamError(t *testing.T) {
 	}
 }
 
-// Anthropic 入站：tool_result 里的图片不能留在 tool 消息里，也不能继续拼进正文 ——
-// 拼进去等于把 base64 当正文分词（Claude Code 读截图、MCP 的截图类工具都把图放在
-// tool_result.content）：模型其实看不到图，token 却按字符数涨。图片另起一条 user
-// 消息，且要等这批工具结果全部落地（插在 assistant.tool_calls 与 tool 之间判 11148）。
-func TestAnthropicToolResultImagesMoveToUserMessage(t *testing.T) {
-	msgsFor := func(messages string) []any {
+func TestAnthropicToolResultImagesNeverBecomeUserMessages(t *testing.T) {
+	reject := func(messages string) {
 		t.Helper()
 		got, _, err := messagesToChat([]byte(`{"model":"m","max_tokens":16,"messages":` + messages + `}`))
-		if err != nil {
-			t.Fatal(err)
+		if err == nil || got != nil {
+			t.Fatalf("tool image promoted: %s", got)
 		}
-		var obj map[string]any
-		if err := json.Unmarshal(got, &obj); err != nil {
-			t.Fatal(err)
-		}
-		msgs, _ := obj["messages"].([]any)
-		return msgs
 	}
 	img := `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}`
 
-	m := msgsFor(`[
+	reject(`[
 		{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"shot","input":{}}]},
 		{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[
 			{"type":"text","text":"done"},` + img + `]}]},
 		{"role":"assistant","content":[{"type":"text","text":"next"}]}]`)
-	var roles []string
-	for _, x := range m {
-		roles = append(roles, asString(x.(map[string]any)["role"]))
-	}
-	if want := "assistant,tool,user,assistant"; strings.Join(roles, ",") != want {
-		t.Fatalf("roles=%v want=%s", roles, want)
-	}
-	if c := asString(m[1].(map[string]any)["content"]); c != "done" || strings.Contains(c, "base64") {
-		t.Fatalf("tool content 不该带图/不该焊 base64: %q", c)
-	}
-	parts, _ := m[2].(map[string]any)["content"].([]any)
-	if len(parts) != 2 || asString(parts[0].(map[string]any)["text"]) != toolImagePlaceholder {
-		t.Fatalf("user msg=%v", m[2])
-	}
-	iu, _ := parts[1].(map[string]any)["image_url"].(map[string]any)
-	if asString(iu["url"]) != "data:image/png;base64,QUJD" {
-		t.Fatalf("image part=%v", parts[1])
-	}
-
-	// 只有图、且 is_error：不能焊成 "error: data:image…"
-	m = msgsFor(`[
+	reject(`[
 		{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"shot","input":{}}]},
 		{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":[` + img + `]}]}]`)
-	if c := asString(m[1].(map[string]any)["content"]); c != "error: " {
-		t.Fatalf("tool content=%q", c)
-	}
-	if len(m) != 3 || asString(m[2].(map[string]any)["role"]) != "user" {
-		t.Fatalf("msgs=%#v", m)
-	}
 }

@@ -31,6 +31,13 @@ func TestE1Replay(t *testing.T) {
 			{"busy500", 500, `{"code":11134,"retry_policy":{"retry":true,"retry_after":1}}`, 1},
 			{"usage429", 429, `{"usage":{"completion_tokens":2}}`, 1},
 			{"usage6004", 429, `{"code":6004,"usage":{"completion_tokens":2}}`, 1},
+			{"roleHTTP", 429, `{"code":6004,"choices":[{"delta":{"role":"assistant"}}]}`, 1},
+			{"unknownRate", 400, `{"code":60040,"msg":"rate limited"}`, 1},
+			{"roundedRate", 400, `{"code":6004.0000000000001,"msg":"rate limited"}`, 1},
+			{"nestedRate", 400, `{"code":6000,"msg":"rate limited","data":{"code":60040}}`, 1},
+			{"unknownFrameRate", 200, strings.Replace(rate, "6004", "60040", 1), 1},
+			{"safeUsageRate", 400, `{"code":6000,"msg":"限流，请切换其他模型"}`, 2},
+			{"safeRate", 400, `{"code":6004,"msg":"rate limited"}`, 2},
 			{"generated", 429, `{"error":{"code":6004,"generated":true}}`, 1},
 			{"finish", 429, `{"code":6004,"choices":[{"finish_reason":"stop"}]}`, 1},
 			{"busyTool", 429, `{"code":6021,"choices":[{"delta":{"tool_calls":[{}]}}]}`, 1},
@@ -55,6 +62,9 @@ func TestE1Replay(t *testing.T) {
 			{"terminal", 200, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n" + rate, 1},
 			{"bundledUsage", 200, `data: {"code":6004,"msg":"limited","usage":{"completion_tokens":2}}` + "\n\n", 1},
 			{"usage", 200, `data: {"usage":{"completion_tokens":2}}` + "\n\n" + rate, 1},
+			{"roleRate", 200, `data: {"choices":[{"delta":{"role":"assistant"}}]}` + "\n\n" + rate, 1},
+			{"priorGenerated", 200, `data: {"generated":true}` + "\n\ndata: {}\n\n" + rate, 1},
+			{"gluedGenerated", 200, `data: {}{"generated":true}` + "\n\n" + rate, 1},
 			{"rate", 200, rate, 2},
 			{"blocked", 400, `{"code":11158,"msg":"model [m] is not allowed for user type [personal_free_user]"}`, 2},
 			{"hostedRate", 200, rate, 1},
@@ -121,7 +131,7 @@ func TestE1Replay(t *testing.T) {
 				if path == "sync" && strings.HasPrefix(name, "reason") && (!strings.Contains(w.Body.String(), `"reasoning_content":"thinking"`) || !strings.Contains(w.Body.String(), `"finish_reason":"length"`)) {
 					t.Errorf("lost partial reasoning or interruption: %s", w.Body)
 				}
-				if calls != tc.want || p.InFlight("a")+p.InFlight("b") != 0 || strings.Contains(w.Body.String(), "你好") != (tc.name == "rate" || tc.name == "blocked" || tc.name == "rejected6004") {
+				if calls != tc.want || p.InFlight("a")+p.InFlight("b") != 0 || strings.Contains(w.Body.String(), "你好") != (tc.name == "rate" || tc.name == "safeRate" || tc.name == "safeUsageRate" || tc.name == "blocked" || tc.name == "rejected6004") {
 					t.Fatalf("calls=%d want %d, leases=%d/%d, status=%d body=%s", calls, tc.want, p.InFlight("a"), p.InFlight("b"), w.Code, w.Body)
 				}
 			})

@@ -4016,20 +4016,20 @@ func chatRejected(status int, kind upstream.ErrKind, body []byte) bool {
 	// A 400 needs a known rejection, not just a substring in an unknown message.
 	if status == http.StatusBadRequest {
 		var env struct {
-			Code any
+			Code json.Number
 			Msg  string
 		}
 		if json.Unmarshal(body, &env) != nil {
 			return false
 		}
-		code := fmt.Sprint(env.Code)
+		code := env.Code.String()
 		switch kind {
 		case upstream.ErrModelParamInvalid:
 			return code == "11133"
 		case upstream.ErrModelBlocked:
 			return code == "11158"
 		case upstream.ErrSoftRate:
-			return code == "6004" || code == "14003" || code == "6000" && upstream.IsModelRateLimit(string(body)) ||
+			return modelRateRejected(code, env.Msg) ||
 				(code == "1" || code == "11140") && env.Msg == "The model provider is rate-limiting requests. Please wait a moment and try again."
 		case upstream.ErrUpstreamBusy:
 			return code == "6020" || code == "6021" || code == "11134"
@@ -4064,8 +4064,18 @@ func segmentGenerated(c *continueReader) bool {
 	return c.seg > 0 || c.veto || c.finish != "" || c.toolSeen || c.text.Len() > 0 || c.reason.Len() > 0
 }
 
+func modelRateRejected(code, msg string) bool {
+	return code == "6004" || code == "14003" || code == "6000" && strings.Contains(msg, "切换其他模型")
+}
+
 func rateRejection(kind upstream.ErrKind, payload string) bool {
-	return kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(payload)
+	var frame struct {
+		Error struct {
+			Code    json.Number
+			Message string
+		}
+	}
+	return kind == upstream.ErrSoftRate && json.Unmarshal([]byte(payload), &frame) == nil && modelRateRejected(frame.Error.Code.String(), frame.Error.Message)
 }
 
 // requestErrorCodes 请求级上游错误 → 400 的 error.code：错在请求本身，同一 body 换任何账号

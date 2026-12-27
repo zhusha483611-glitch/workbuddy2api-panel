@@ -5,6 +5,7 @@
 package upstream
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"log"
@@ -137,19 +138,47 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	return out, req, eff
 }
 
+// Keep exact JSON numbers in schemas and arguments. Legacy background helpers
+// still expect json.Unmarshal's float64 throughout the request.
+func decodeChatObject(body []byte, httpChat bool) map[string]any {
+	var obj map[string]any
+	if !httpChat {
+		if json.Unmarshal(body, &obj) != nil {
+			return nil
+		}
+		return obj
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	if d.Decode(&obj) != nil || len(bytes.TrimSpace(body[d.InputOffset():])) != 0 {
+		return nil
+	}
+	// mapChatBudget validates these as float64 and bounds them to exact integers.
+	for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if n, ok := obj[key].(json.Number); ok {
+			v, err := n.Float64()
+			if err != nil {
+				return nil
+			}
+			obj[key] = v
+		}
+	}
+	return obj
+}
+
 // CheckHostedInput runs the same input checks before a hosted probe, which would
 // otherwise see only a subset of the original parameters. Ordinary chat skips this pass.
 func (c *Client) CheckHostedInput(body []byte, realm, model string, policy livecfg.Policy) error {
-	var obj map[string]any
-	if json.Unmarshal(body, &obj) != nil || obj == nil {
+	obj := decodeChatObject(body, true)
+	if obj == nil {
 		return ErrLossyConversion
 	}
 	efforts, _ := EffortListing(realm, model, c.effortsSnapshot(realm)[model], "")
-	return validateChatInput(obj, c.SanitizeFingerprints.Load(), model, c.modelMaxOutSnapshot(realm)[model], efforts, policy)
+	return validateChatInput(obj, c.SanitizeFingerprints.Load(), realm, model, c.modelMaxOutSnapshot(realm)[model], efforts, policy)
 }
 
-// Validate before any history trim. mapChatBudget only mutates the local decoded object.
-func validateChatInput(obj map[string]any, sanitize bool, model string, cap int64, efforts []string, policy livecfg.Policy) error {
+// Validate and map constraints on the local decoded object before any history trim.
+func validateChatInput(obj map[string]any, sanitize bool, realm, model string, cap int64, efforts []string, policy livecfg.Policy) error {
 	if sanitize && hasPrivateMetadata(obj) {
 		return ErrLossyConversion
 	}
@@ -159,7 +188,7 @@ func validateChatInput(obj map[string]any, sanitize bool, model string, cap int6
 			return ErrLossyConversion
 		}
 	}
-	if !mapChatBudget(obj, model, cap, policy.Allows(livecfg.Budget)) {
+	if !mapChatBudget(obj, model, cap, policy.Allows(livecfg.Budget)) || !mapChatTools(obj, realm, model) {
 		return ErrLossyConversion
 	}
 	if !policy.Allows(livecfg.Thinking) && len(efforts) > 0 {
@@ -172,8 +201,8 @@ func validateChatInput(obj map[string]any, sanitize bool, model string, cap int6
 
 func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, behavior *ChatBehavior) ([]byte, string, string, error) {
 	prepareBodyParses.Add(1)
-	var obj map[string]any
-	if err := json.Unmarshal(src, &obj); err != nil || obj == nil {
+	obj := decodeChatObject(src, behavior != nil)
+	if obj == nil {
 		return src, "", "", ErrLossyConversion
 	}
 	// 先剥 realm 前缀：后续 injectCatalogMaxTokens / clampGPTMinMaxTokens /
@@ -190,7 +219,7 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	requested := requestedEffort(obj)
 	if behavior == nil {
 		translateMaxCompletionTokens(obj)
-	} else if err := validateChatInput(obj, sanitize, modelName, maxOut[modelName], efforts[modelName], behavior.Policy); err != nil {
+	} else if err := validateChatInput(obj, sanitize, realm, modelName, maxOut[modelName], efforts[modelName], behavior.Policy); err != nil {
 		return nil, requested, "", err
 	}
 	if budget {
@@ -202,9 +231,9 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	if _, has := obj["stream_options"]; !has {
 		obj["stream_options"] = map[string]any{"include_usage": true}
 	}
-	normalizeToolChoice(obj)
-	normalizeToolPatterns(obj)
 	if behavior == nil {
+		normalizeToolChoice(obj)
+		normalizeToolPatterns(obj)
 		normalizeRoles(obj)
 		normalizeMessageContent(obj)
 	}
@@ -719,6 +748,114 @@ func ensureConsoleSystem(body []byte) []byte {
 		return body
 	}
 	return out
+}
+
+// HTTP uses a string-only choice on the wire. Never reduce a restriction to auto.
+func mapChatTools(obj map[string]any, realm, model string) bool {
+	if v, present := obj["parallel_tool_calls"]; present {
+		if _, ok := v.(bool); !ok {
+			return false
+		}
+	}
+	choice, ok := chatToolChoice(obj["tool_choice"])
+	if !ok {
+		return false
+	}
+	if choice == "none" {
+		delete(obj, "tools")
+		delete(obj, "tool_choice")
+		delete(obj, "functions")
+		delete(obj, "function_call")
+		return true
+	}
+	if obj["functions"] != nil || obj["function_call"] != nil {
+		return false // legacy and modern controls cannot safely be mixed
+	}
+	tools, ok := obj["tools"].([]any)
+	if !ok && obj["tools"] != nil {
+		return false
+	}
+	names := make(map[string]bool, len(tools))
+	kimi := realmKey(realm) == "cn" && strings.HasPrefix(model, "kimi")
+	budget := 10000
+	for i, raw := range tools {
+		tool, _ := raw.(map[string]any)
+		if tool["type"] != "function" {
+			return false
+		}
+		fn, nested := tool["function"].(map[string]any)
+		if _, present := tool["function"]; !present {
+			delete(tool, "type")
+			fn = tool
+			tools[i] = map[string]any{"type": "function", "function": fn}
+		} else if !nested || len(tool) != 2 {
+			return false
+		}
+		name, _ := fn["name"].(string)
+		if name == "" || strings.TrimSpace(name) != name || names[name] {
+			return false
+		}
+		names[name] = true
+		if _, valid := fn["strict"].(bool); !valid && fn["strict"] != nil {
+			return false
+		}
+		if raw, present := fn["parameters"]; present {
+			params, ok := raw.(map[string]any)
+			if !ok || !mapChatSchema(params, kimi, &budget) {
+				return false
+			}
+		}
+	}
+	if choice == "" {
+		return true
+	}
+	obj["tool_choice"] = choice
+	switch choice {
+	case "auto":
+		return true
+	case "required":
+		return len(names) > 0
+	default:
+		return names[choice]
+	}
+}
+
+func chatToolChoice(raw any) (string, bool) {
+	switch v := raw.(type) {
+	case nil:
+		return "", true
+	case string:
+		if strings.EqualFold(strings.TrimSpace(v), "none") {
+			return "none", true
+		}
+		return v, v != ""
+	case map[string]any:
+		typ, _ := v["type"].(string)
+		typ = strings.ToLower(strings.TrimSpace(typ))
+		if len(v) == 1 {
+			switch typ {
+			case "none", "auto", "required":
+				return typ, true
+			}
+		}
+		if typ != "function" || len(v) != 2 {
+			return "", false
+		}
+		if nested, present := v["function"]; present {
+			v, _ = nested.(map[string]any)
+			if len(v) != 1 {
+				return "", false
+			}
+		}
+		name, _ := v["name"].(string)
+		// Reserved names cannot be distinguished from controls on this wire.
+		switch strings.ToLower(name) {
+		case "", "auto", "required", "none":
+			return "", false
+		}
+		return name, true
+	}
+	return "", false
 }
 
 // normalizeToolChoice 按上游 Go struct（string 类型）改写 OpenAI tool_choice。

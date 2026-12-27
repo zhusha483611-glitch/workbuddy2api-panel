@@ -65,10 +65,10 @@
 <!-- queue -->
 | ID | 状态 | 前置（逗号分隔） | 写锁 | 可写范围与任务 | 独立验收 | 派工或审核证据 |
 |---|---|---|---|---|---|---|
-| A1 | TODO | - | fixtures | S 新增保真测试夹具，复用 `fakeContinueUpstream`、`reqBody`、`testPoolWith`；重建下方 16 个场景 | 真实 Handler 到假 Transport，可检查解压后的逐跳请求、终态和回放；旧行为先作特征测试，不依赖临时文件。S | - |
-| A2 | TODO | - | config | C/config、`config.example.json`、`internal/livecfg`：策略解析、零值、授权清单及旧配置迁移判定 | 缺键、旧 true、非法值、显式关闭、环境覆盖、重复补键、敏感字段不落新日志；示例键齐全。C | - |
-| A3 | TODO | - | client | U/client、global_models、model_catalog、effort_catalog：沿用 ModelInfo，区分已知与缺失，按域/模型/版本取能力 | 两域同名不串；工具、图片、推理、上下文和输出上限含缺失样本；无依据的能力不得标支持。U | - |
-| A4 | TODO | - | event | `internal/reqlog`：扩展 Event，定义逐请求计数、终态、变换原因、耗时及用量口径 | 新旧 JSONL 均可读，未知与零可区分，旧 attempts 不变，默认无敏感内容。O | - |
+| A1 | DONE | - | fixtures | S 新增保真测试夹具，复用 `fakeContinueUpstream`、`reqBody`、`testPoolWith`；重建下方 16 个场景 | 真实 Handler 到假 Transport，可检查解压后的逐跳请求、终态和回放；旧行为先作特征测试，不依赖临时文件。S | 5adc03b;16×3 + S 两次通过;复核通过 |
+| A2 | DONE | - | config | C/config、`config.example.json`、`internal/livecfg`：策略解析、零值、授权清单及旧配置迁移判定 | 缺键、旧 true、非法值、显式关闭、环境覆盖、重复补键、敏感字段不落新日志；示例键齐全。C | 5c63551;C 两次通过;复核通过 |
+| A3 | DONE | - | client | U/client、global_models、model_catalog、effort_catalog：沿用 ModelInfo，区分已知与缺失，按域/模型/版本取能力 | 两域同名不串；工具、图片、推理、上下文和输出上限含缺失样本；无依据的能力不得标支持。U | d7167d0;U 两次通过;复核通过 |
+| A4 | DONE | - | event | `internal/reqlog`：扩展 Event，定义逐请求计数、终态、变换原因、耗时及用量口径 | 新旧 JSONL 均可读，未知与零可区分，旧 attempts 不变，默认无敏感内容。O | 94bd2fe;O 两次通过;复核通过 |
 | G1 | TODO | A1,A2,A3,A4 | main | 主代理：冻结接口并接线 C/main、S/handler、U/headers、client、payload；固定请求策略、观测传递点和有损转换错误；共享旧测试改用显式增强夹具 | 入口早于托管探测，RequestLog 关/开、热改中请求、裸 NewHandler、辅助调用均有测试；接口可编译，未上线。C S U O | - |
 | B1 | TODO | G1 | reader | S/continue、browser_complete、narration、toolonly、starved：隔离基础帧处理和增强判定 | Native 不进换段决策，也不提前吞浏览器标记；粘帧、注释、心跳、取消、Close、usage 仍正确。S | - |
 | B2 | TODO | G1 | sse | U/sse、sse_frame_split、truncation、thinktag：审查流式、聚合、合成流的终态生成 | 分清 length、无终态 EOF、显式错误、仅 DONE；不把故障当正常完成，不交付半截可执行调用。U | - |
@@ -164,3 +164,10 @@ go build ./...
 ## 主代理记录
 
 每次交接在此追加一行：`ID / 基线 → 补丁或检查点 / 实际命令与结果 / 审核意见与返工 / 风险或下一步`。只留脱敏摘要，不保存真实会话。任务状态始终只改上表。
+
+执行基线 `4ea2c16`，`fidelity/integration`；无子代理工具，主代理串行开发，在 `../fidelity-check` 以独立提交复核后快进集成。每行引用的命令组见上，均 `-count=1`，关闭真实探针、认证目录迁移与模块下载。
+
+- A1 / 77fb540 → 5adc03b / `go test -count=3 ./internal/server -run '^TestFidelity'`、S 合入前后均通过。复核首跳角色、合成 user、真实终态和续链。现状含错误续写，仅是改造前基准。
+- A2 / 5adc03b → 5c63551 / `-run 'Test(BehaviorMigration|Prompt)'`、C 通过。复核时恢复 Load 原有的环境覆盖前文件校验。旧 custom/append 没有显式授权拒绝启动。
+- A3 / 5c63551 → d7167d0 / `TestModelCapabilitiesExact`、U 通过。审查两域刷新、显式 false 不被补全覆盖，未声明并行、结构化能力仍为未知。
+- A4 / d7167d0 → 94bd2fe / `TestFidelityEvent`、归档过滤及 O 通过。新旧 JSON、缺失与 0 对照；本项只定义结构，E 阶段采集。

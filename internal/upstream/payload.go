@@ -137,14 +137,44 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	return out, req, eff
 }
 
+// CheckHostedInput runs the same input checks before a hosted probe, which would
+// otherwise see only a subset of the original parameters. Ordinary chat skips this pass.
+func (c *Client) CheckHostedInput(body []byte, realm, model string, policy livecfg.Policy) error {
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil || obj == nil {
+		return ErrLossyConversion
+	}
+	efforts, _ := EffortListing(realm, model, c.effortsSnapshot(realm)[model], "")
+	return validateChatInput(obj, c.SanitizeFingerprints.Load(), model, c.modelMaxOutSnapshot(realm)[model], efforts, policy)
+}
+
+// Validate before any history trim. mapChatBudget only mutates the local decoded object.
+func validateChatInput(obj map[string]any, sanitize bool, model string, cap int64, efforts []string, policy livecfg.Policy) error {
+	if sanitize && hasPrivateMetadata(obj) {
+		return ErrLossyConversion
+	}
+	if raw, present := obj["messages"]; present {
+		msgs, ok := raw.([]any)
+		if !ok || !ValidChatHistory(msgs) {
+			return ErrLossyConversion
+		}
+	}
+	if !mapChatBudget(obj, model, cap, policy.Allows(livecfg.Budget)) {
+		return ErrLossyConversion
+	}
+	if !policy.Allows(livecfg.Thinking) && len(efforts) > 0 {
+		if requested := requestedEffort(obj); requested != "" && !isOffEffort(requested) && !containsEffort(efforts, requested) {
+			return ErrLossyConversion
+		}
+	}
+	return nil
+}
+
 func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, behavior *ChatBehavior) ([]byte, string, string, error) {
 	prepareBodyParses.Add(1)
 	var obj map[string]any
 	if err := json.Unmarshal(src, &obj); err != nil || obj == nil {
 		return src, "", "", ErrLossyConversion
-	}
-	if behavior != nil && sanitize && hasPrivateMetadata(obj) {
-		return nil, "", "", ErrLossyConversion
 	}
 	// 先剥 realm 前缀：后续 injectCatalogMaxTokens / clampGPTMinMaxTokens /
 	// injectThinking / normalizeReasoningEffort 都按裸模型名查表，晚一步就会查空。
@@ -157,10 +187,11 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	modelName, _ := obj["model"].(string)
 	thinking := behavior == nil || behavior.Policy.Allows(livecfg.Thinking)
 	budget := behavior == nil || behavior.Policy.Allows(livecfg.Budget)
+	requested := requestedEffort(obj)
 	if behavior == nil {
 		translateMaxCompletionTokens(obj)
-	} else if !mapChatBudget(obj, modelName, maxOut[modelName], budget) {
-		return nil, "", "", ErrLossyConversion
+	} else if err := validateChatInput(obj, sanitize, modelName, maxOut[modelName], efforts[modelName], behavior.Policy); err != nil {
+		return nil, requested, "", err
 	}
 	if budget {
 		clampGPTMinMaxTokens(obj)
@@ -179,28 +210,20 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	}
 	normalizeImageURL(obj)
 	normalizeStop(obj)
-	dropReasoningContentParts(obj)
-	// 历史裁剪先于 tool 配对：cut 落在整轮边界上，不会切出半个 tool 配对；
-	// 万一客户端自己的历史本来就断了，后面两步照样兜底。
-	trimHistory(obj, keepRounds)
-	// tool 配对四步（见 tool_pairing.go）：先并相邻调用批，再重排早到结果，再重排插入物，最后清孤儿。
-	// 所有模型一律执行（独立于 deepseek-only 的 sanitize 开关）。这是「让请求通过」的
-	// 安全网——不完整配对的 tool_calls/tool 结果会让上游对之后每条消息都返 400，
-	// 必须先行剔除；插在结果中间的非 tool 消息（Codex image_resize_notice）同样判
-	// 配对断裂，先 repack 挪后，再 cleanup 删孤儿，两侧同口径。
-	// mergeAdjacent 排最前：相邻两批 tool_calls（中间夹正文）是「前一批无结果调用」，
-	// 不先并批，reorderEarly / repack 都把它当两条独立 assistant 原样放过。
-	if msgs, ok := obj["messages"].([]any); ok {
-		msgs, _ = mergeAdjacentToolCalls(msgs)
-		msgs, _ = reorderEarlyToolResults(msgs)
-		msgs, _ = repackToolResultBlocks(msgs)
-		msgs, _ = cleanupOrphanToolCalls(msgs)
-		// 无改动时两步都返回原 slice，这里回写等于零操作；任一步重排/删除
-		// （哪怕后续步骤零改动）也必须落到 obj——不能只在「最后一步改动」时回写，
-		// 否则 repack 单独生效的结果会被原 slice 覆盖丢失。
-		obj["messages"] = msgs
+	// Only legacy/background callers may repair a broken history. HTTP requests
+	// must pass validation even when explicitly retaining only recent rounds.
+	if behavior == nil {
+		dropReasoningContentParts(obj)
+		trimHistory(obj, keepRounds)
+		if msgs, ok := obj["messages"].([]any); ok {
+			msgs, _ = mergeAdjacentToolCalls(msgs)
+			msgs, _ = reorderEarlyToolResults(msgs)
+			msgs, _ = repackToolResultBlocks(msgs)
+			obj["messages"], _ = cleanupOrphanToolCalls(msgs)
+		}
+	} else if behavior.Policy.Allows(livecfg.History) {
+		trimHistory(obj, keepRounds)
 	}
-	requested := requestedEffort(obj)
 	effort := requested
 	if thinking {
 		// Apply overrides before injectThinking consumes an explicit off value.
@@ -210,33 +233,30 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 		if policyEffort != "" {
 			effort = policyEffort
 		}
-	} else if supported := efforts[modelName]; len(supported) > 0 && requested != "" && !isOffEffort(requested) && !containsEffort(supported, requested) {
-		return nil, requested, "", ErrLossyConversion
 	}
 	if budget {
 		ensureMinOutputBudget(obj, effort, maxOut)
 	}
-	// DeepSeek 多轮一致性：assistant 消息带 reasoning 痕迹时回填 reasoning_content
-	// （requiresReasoningContentOnAssistantMessages，见 thinking.go）。
-	backfillReasoningContent(obj)
-	// 出站前最后一道形状检查，两条都是「不可自愈的 400」：
-	//   - 空 text 段（11151）：客户端重试只会重放同一段历史，换号也救不回来；
-	//   - reasoning 镜像：Kimi/GLM/MiniMax 等按 `reasoning` 读历史，只看
-	//     reasoning_content 的话它们的多轮一致性校验会挂。
-	// 位置必须在 repack/cleanup 之后（那两步会把字符串 content 挪到别的消息上，先补位
-	// 再挪动等于漏掉被挪过去的那一段），也必须在 sanitize 之后（只含指纹的 text 段会被
-	// 净化洗成空串，先补位的话出站仍带 ""，照样 11151）。
-	mirrorUpstreamReasoning(obj)
+	if behavior == nil {
+		backfillReasoningContent(obj)
+	}
+	if behavior == nil || behavior.Policy.Allows(livecfg.History) {
+		mirrorUpstreamReasoning(obj)
+	}
 	if sanitize && (behavior == nil || behavior.Policy.Allows(livecfg.Prompt)) {
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs, brandGlobal)
+			if behavior != nil && !ValidChatHistory(msgs) {
+				return nil, requested, "", ErrLossyConversion
+			}
 		}
 		// tools 是客户端自带的能力声明，描述由客户端作者撰写，同样会带身份句
 		// （上游 issue：只洗 messages 时整段工具描述原样出站）。issue #395 同类。
 		// 不看 brandGlobal：工具描述不是用户发言，identity 档下也要洗（issue #337）。
 		sanitizeTools(obj["tools"])
 	}
-	if msgs, ok := obj["messages"].([]any); ok {
+	if behavior == nil {
+		msgs, _ := obj["messages"].([]any)
 		guardEmptyTextParts(msgs)
 	}
 	// 会话轮级字段（issue #51）：本轮已解析好的 map 就地补，与本函数的序列化合并；
@@ -262,11 +282,11 @@ func prepareChatBody(src []byte, sanitize, brandGlobal bool, efforts map[string]
 	return out, requested, effort, nil
 }
 
-// trimHistory 只保留最近 keep 轮对话（issue #99）：一轮 = 一条 user 消息，连同其后
+// trimHistory 只保留最近 keep 轮对话（issue #99）：一轮 = 一条真实 user 消息，连同其后
 // 的 assistant/tool 回复。更早的整轮丢弃——长会话的输入 token 几乎全在这里。
 //
 // 三条约束：
-//   - system 消息一条不删。它们是协议与人格，删了上游要么 400 11-128 要么人格丢失；
+//   - system / developer 消息一条不删，保留原始顺序；
 //     cut 之前出现的 system 也提到前面保留（客户端把 system 插在中间的情况）。
 //   - cut 只落在 user 下标上，所以保留段开头永远不是 tool 结果——不会切出半个
 //     tool 配对（配不成对的上游直接 400）。客户端自己断掉的历史仍由后面的
@@ -282,7 +302,7 @@ func trimHistory(obj map[string]any, keep int) {
 	}
 	users := make([]int, 0, 8)
 	for i, m := range msgs {
-		if mm, ok := m.(map[string]any); ok && mm["role"] == "user" {
+		if mm, ok := m.(map[string]any); ok && mm["role"] == "user" && mm["startsNewUserRequest"] != false {
 			users = append(users, i)
 		}
 	}
@@ -292,7 +312,7 @@ func trimHistory(obj map[string]any, keep int) {
 	cut := users[len(users)-keep]
 	kept := make([]any, 0, len(msgs)-cut+4)
 	for _, m := range msgs[:cut] {
-		if mm, ok := m.(map[string]any); ok && mm["role"] == "system" {
+		if mm, ok := m.(map[string]any); ok && (mm["role"] == "system" || mm["role"] == "developer") {
 			kept = append(kept, m)
 		}
 	}

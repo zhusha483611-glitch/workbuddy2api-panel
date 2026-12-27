@@ -227,9 +227,7 @@ func TestResponsesReasoningCompaction(t *testing.T) {
 	}
 }
 
-// TestResponsesReasoningEndToEndWire 端到端：reasoning 回放 → 出站管线 → 上游收到的
-// assistant 同时带 reasoning_content 与镜像出的 reasoning（kimi 家族读后者）。这钉住
-// 「回放」与既有 mirrorUpstreamReasoning 的衔接：转换层若再丢思考，镜像无从补起。
+// Native 回放只送客户端提供的思考，不额外镜像。
 func TestResponsesReasoningEndToEndWire(t *testing.T) {
 	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) {
 		return 200, `data: {"id":"r1","choices":[{"index":0,"delta":{"content":"ok"}}]}` + "\n\n" +
@@ -262,12 +260,11 @@ func TestResponsesReasoningEndToEndWire(t *testing.T) {
 			continue
 		}
 		rc, _ := m["reasoning_content"].(string)
-		r, _ := m["reasoning"].(string)
 		if rc != "思考一" {
 			t.Fatalf("上游未收到回放思考（reasoning_content=%q）：%s", rc, (*reqs)[0])
 		}
-		if r != "思考一" {
-			t.Fatalf("kimi 家族的 reasoning 镜像缺失（reasoning=%q）：%s", r, (*reqs)[0])
+		if _, mirrored := m["reasoning"]; mirrored {
+			t.Fatalf("native added a duplicate reasoning field: %s", (*reqs)[0])
 		}
 		return
 	}

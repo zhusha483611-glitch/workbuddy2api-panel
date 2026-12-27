@@ -31,6 +31,10 @@ func ValidChatHistory(messages []any) bool {
 				if isEmptyText(part) {
 					return false
 				}
+			case "image_url":
+				if role == "tool" {
+					return false
+				}
 			case "reasoning", "reasoning_text":
 				return false // unsupported content types cannot be silently stripped
 			}

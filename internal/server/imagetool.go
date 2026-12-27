@@ -76,7 +76,7 @@ var errNoImageData = errors.New("出图回执里没有图片")
 
 // imageAugment 探测 → 出图 → 注入。返回 nil body 表示没有可交付的内容（探测失败、
 // 模型没打算出图），调用方按普通对话继续；items 是补进回程 output 的输出项。
-func (h *Handler) imageAugment(ctx context.Context, chat []byte) ([]byte, []any) {
+func (h *Handler) imageAugment(ctx context.Context, chat []byte, realm string) ([]byte, []any) {
 	var obj map[string]any
 	if err := json.Unmarshal(chat, &obj); err != nil {
 		return nil, nil
@@ -85,7 +85,7 @@ func (h *Handler) imageAugment(ctx context.Context, chat []byte) ([]byte, []any)
 	if len(msgs) == 0 {
 		return nil, nil
 	}
-	calls, _, _, _, err := h.hostedProbe(ctx, obj, msgs, imageToolName)
+	calls, _, _, err := h.hostedProbe(ctx, obj, msgs, realm, imageToolName)
 	if err != nil {
 		log.Printf("WARN: [responses] image_generation 探测失败，降级为普通对话: %v", err)
 		return nil, nil
@@ -118,8 +118,9 @@ func (h *Handler) imageAugment(ctx context.Context, chat []byte) ([]byte, []any)
 		out[k] = v
 	}
 	out["messages"] = append(append([]any{}, msgs...), map[string]any{
-		"role":    "user",
-		"content": imageToolContext(notes, len(items)),
+		"role":                 "user",
+		"content":              imageToolContext(notes, len(items)),
+		"startsNewUserRequest": false,
 	})
 	b, err := json.Marshal(out)
 	if err != nil {

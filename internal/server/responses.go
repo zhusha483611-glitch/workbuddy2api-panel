@@ -86,30 +86,23 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 			cancel: cancel,
 		}) // 返回值忽略：超限时 begin 自己打 WARN，本轮照常跑
 	}
-	// 声明了托管 image_generation 的请求，探测 + 出图（真扣积分）都发生在 chatCompletions
-	// 的积分闸之前：闸要提前到这里，否则到顶后仍会白出一张图，对话那一步才被拒、图丢了。
-	if meta.imageTool {
-		if !h.admitBudget(rw) {
-			// 已经 begin 过的在途档案要清掉：被拒的请求不会再有 complete，
-			// 留着它只会占满 TTL 和 GET（cancel 端点还能看到一个永不结束的 id）。
-			if st.enabled {
-				h.respStore.discard(st.id)
+	var augment func([]byte, string) []byte
+	if len(srv) > 0 || meta.imageTool {
+		augment = func(body []byte, realm string) []byte {
+			if len(srv) > 0 && ctx.Err() == nil {
+				if augmented, _ := h.searchAugment(ctx, body, realm, srv[0]); augmented != nil {
+					body = augmented
+				}
 			}
-			return
-		}
-		// 已经放行：出图会把累计推高，对话一步不能再按新累计把整个请求拒掉（见 budgetAdmittedKey）。
-		ctx = context.WithValue(ctx, budgetAdmittedKey{}, true)
-	}
-	// 声明了托管 web_search → 网关侧执行（探测→检索→结果注入，同 /v1/messages）。
-	if len(srv) > 0 {
-		if augmented, _ := h.searchAugment(ctx, chat, srv[0]); augmented != nil {
-			chat = augmented
-		}
-	}
-	// 声明了托管 image_generation → 网关出图，成品作为输出项补进回程（见 imagetool.go）。
-	if meta.imageTool {
-		if augmented, items := h.imageAugment(ctx, chat); augmented != nil {
-			chat, meta.preItems = augmented, items
+			if meta.imageTool && ctx.Err() == nil {
+				if augmented, items := h.imageAugment(ctx, body, realm); augmented != nil {
+					body, meta.preItems = augmented, items
+				}
+			}
+			if ctx.Err() != nil {
+				rw.abort(499)
+			}
+			return body
 		}
 	}
 	if ctx.Err() != nil {
@@ -119,7 +112,7 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	r2 := r.Clone(ctx)
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
-	h.chatCompletions(rw, r2)
+	h.serveChat(rw, r2, augment)
 }
 
 func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, error) {

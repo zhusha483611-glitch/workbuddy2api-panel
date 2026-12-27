@@ -76,7 +76,7 @@ func toolProbeFunction(name string) map[string]any {
 // searchAugment 探测→检索→注入。返回 nil body 表示没有可注入的内容（探测失败、模型没用
 // 搜索、检索全部失败），调用方按普通对话继续；prelude 是给 Anthropic 客户端回报的
 // server_tool_use / web_search_tool_result 块（Responses 侧暂不合成等价 output item）。
-func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSearchTool) ([]byte, []any) {
+func (h *Handler) searchAugment(ctx context.Context, chat []byte, realm string, tool serverSearchTool) ([]byte, []any) {
 	// features.hosted_web_search_enabled=false：客户端声明了托管 web_search 也不探测/
 	// 不检索/不注入，直接按普通对话跑（探测轮每轮多打一次上游，issue #396）。
 	if h.loadLive().WebSearchOff {
@@ -98,7 +98,7 @@ func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSea
 	var items []string
 	var done []searchDone
 	for uses := 0; uses < limit; {
-		calls, next, realm, bare, err := h.hostedProbe(ctx, obj, probeMsgs, tool.Name)
+		calls, next, bare, err := h.hostedProbe(ctx, obj, probeMsgs, realm, tool.Name)
 		if err != nil {
 			log.Printf("WARN: [messages] web_search 探测失败，降级为普通对话: %v", err)
 			return nil, nil
@@ -132,8 +132,9 @@ func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSea
 		out[k] = v
 	}
 	out["messages"] = append(append([]any{}, msgs...), map[string]any{
-		"role":    "user",
-		"content": webSearchContext(items),
+		"role":                 "user",
+		"content":              webSearchContext(items),
+		"startsNewUserRequest": false,
 	})
 	b, err := json.Marshal(out)
 	if err != nil {
@@ -156,13 +157,10 @@ func probeFunctionDescription(name string) string {
 // hostedProbe 一轮「让模型自己写参数」的非流式探测：把托管工具声明成 function 送上去，
 // 取回它对本工具的调用（web_search / image_generation 共用）。err 非 nil 表示探测失败，
 // 调用方降级为普通对话；calls 为空表示模型这一轮没打算用该工具。
-func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []any, toolName string) (calls []searchCall, probeMsgs []any, realm, bare string, err error) {
+func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []any, realm, toolName string) (calls []searchCall, probeMsgs []any, bare string, err error) {
 	// realm 前缀是网关侧路由协议：出站与选号一律用裸模型名（与 chat 路径同一口径，
 	// 否则上游对带前缀的名字回 11102「model ... service info not found」）。
-	realm, bare = resolveModel(asString(obj["model"]))
-	if realm != "global" {
-		realm = "cn"
-	}
+	_, bare = resolveModel(asString(obj["model"]))
 	tools, _ := obj["tools"].([]any)
 	probeTools := append(append([]any{}, tools...), toolProbeFunction(toolName))
 	probe := map[string]any{"model": bare, "messages": msgs, "tools": probeTools, "stream": false}
@@ -173,13 +171,13 @@ func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []an
 	}
 	pb, err := json.Marshal(probe)
 	if err != nil {
-		return nil, nil, realm, bare, err
+		return nil, nil, bare, err
 	}
 	msg, err := h.probeOnce(ctx, realm, bare, pb)
 	if err != nil {
-		return nil, nil, realm, bare, err
+		return nil, nil, bare, err
 	}
-	return toolCalls(msg, toolName), append(append([]any{}, msgs...), msg), realm, bare, nil
+	return toolCalls(msg, toolName), append(append([]any{}, msgs...), msg), bare, nil
 }
 
 // toolResultMsg 探测轮里的一条工具结果（回填给模型看的那一半）。

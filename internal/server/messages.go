@@ -77,14 +77,6 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	// 客户端声明了 web_search 服务端工具 → 网关侧执行（探测→检索→结果注入）；
-	// 注入失败不改语义：searchAugment 返回 nil body 时按普通对话继续。
-	var prelude []any
-	if len(srv) > 0 {
-		if augmented, blocks := h.searchAugment(r.Context(), chat, srv[0]); augmented != nil {
-			chat, prelude = augmented, blocks
-		}
-	}
 	var peek struct {
 		Stream bool `json:"stream"`
 	}
@@ -92,9 +84,24 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 	r2 := r.Clone(r.Context())
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
-	rw := &messagesWriter{ResponseWriter: w, stream: peek.Stream, prelude: prelude}
-	defer rw.finish()
-	h.chatCompletions(rw, r2)
+	rw := &messagesWriter{ResponseWriter: w, stream: peek.Stream}
+	var augment func([]byte, string) []byte
+	if len(srv) > 0 {
+		augment = func(body []byte, realm string) []byte {
+			if r.Context().Err() == nil {
+				if augmented, blocks := h.searchAugment(r.Context(), body, realm, srv[0]); augmented != nil {
+					body, rw.prelude = augmented, blocks
+				}
+			}
+			return body
+		}
+	}
+	h.serveChat(rw, r2, augment)
+	if r.Context().Err() != nil && !rw.hdrSent {
+		w.WriteHeader(499)
+		return
+	}
+	rw.finish()
 }
 
 // countTokens POST /v1/messages/count_tokens：Anthropic 官方计数端点。

@@ -1376,8 +1376,7 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 	return dynamicModelsCache.ids
 }
 
-// admitBudget 过积分闸，拒绝时已写出错误响应并返回 false。chatCompletions 与「出图先于
-// 对话」的 Responses 入口共用，两处的拒绝形状必须一致。
+// admitBudget 一次请求只过一次积分闸，在托管探测和出图之前。
 func (h *Handler) admitBudget(w http.ResponseWriter) bool {
 	ok, why := h.budget.admit()
 	if ok {
@@ -1394,10 +1393,6 @@ func (h *Handler) admitBudget(w http.ResponseWriter) bool {
 	return false
 }
 
-// budgetAdmittedKey 上游入口（/v1/responses 的托管出图）已经过了积分闸：同一请求后面的对话环节不再判。
-// 否则出图入账后累计越过上限，对话一步就会被拒——图扣了钱却交不出去。代价是最多超支一次对话。
-type budgetAdmittedKey struct{}
-
 // 模型降级后的「实际模型」按**线协议原值**记：to 就是 applyFallback 写进出站 body 的
 // 那个字符串（带不带域前缀都以它为准）。不要在这里自造 realm 前缀——请求侧的 st.model 取
 // 客户端/别名解析后的原值（通常是裸名），单边补前缀会让流水行与面板变成
@@ -1413,7 +1408,12 @@ func toolsForbidden(choice any) bool {
 }
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
-	if admitted, _ := r.Context().Value(budgetAdmittedKey{}).(bool); !admitted && !h.admitBudget(w) {
+	h.serveChat(w, r, nil)
+}
+
+// Protocol adapters defer hosted side effects until the same admission checks as Chat.
+func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment func([]byte, string) []byte) {
+	if !h.admitBudget(w) {
 		return
 	}
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
@@ -1431,7 +1431,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// （2026-11-27 真机实测：body 以 "POST " 开头也照转）。这里提前拦住，并把开头片段
 	// 回给客户端：报的人一眼就能看到自己的客户端到底发了什么，不用等服务端抓包。
 	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
-	if trimmed := bytes.TrimSpace(body); !json.Valid(trimmed) {
+	if trimmed := bytes.TrimSpace(body); !json.Valid(trimmed) || trimmed[0] != '{' {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
 			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
 		return
@@ -1760,8 +1760,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					Requests: row.Usage.Requests, ResetAt: resetAt, Reason: d.Reason,
 				})
 			}
-			switch d.Action {
-			case ratelimit.ActionHold:
+			// Every hop must pass the same quota check before any hosted side effect.
+			for hop := 0; d.Action == ratelimit.ActionDegrade && hop < modelLimitDegradeHops; hop++ {
+				if d.Target == "" || activeFallbackTried[d.Target] ||
+					!h.allowedModel(realm, d.Target) || h.hiddenModel(realm, d.Target) {
+					break
+				}
+				log.Printf("model limit degrade: %s -> %s (realm %s): %s", curModel, d.Target, realm, d.Reason)
+				applyFallback(d.Target)
+				st.modelEff = curModel
+				d = tr.Decide(realm, curModel)
+			}
+			if d.Action == ratelimit.ActionHold || d.Action == ratelimit.ActionDegrade {
 				msg := fmt.Sprintf("model %s hit its token/credit quota on realm %s", curModel, realm)
 				if d.Reason != "" {
 					msg = fmt.Sprintf("model %s hit its token/credit quota on realm %s: %s", curModel, realm, d.Reason)
@@ -1777,34 +1787,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusTooManyRequests
 				st.outcome = reqlog.OutcomeHTTPError
 				return
-			case ratelimit.ActionDegrade:
-				// 降级目标仍要过白/黑名单：策略链是运维建议，禁用的是运维决定，后者更硬。
-				//
-				// 允许再降一级：配额是**按模型各算的**，目标模型自己也可能已经吃紧。
-				// 不复查就往下走，等于「明知道目标也会超额还照样发出去」，本地限流就成了
-				// 摆设。每换一次模型都重新判一次，最多降 modelLimitDegradeHops 级；
-				// fallbackTried 保证不会在 A→B→A 之间打转。此处还没选中账号，用空 UID
-				// 的预检查去重表。
-				//
-				// 这里**不**套 6004 的「全池额度冷却」门控：这条链是运维在面板上写下的
-				// 显式意图（本地配额吃紧就换模型），跟上游有没有 6004 无关；套上去会让
-				// 「本地配额超了但还没人撞过 6004」的部署彻底不降级，等于把这条链关掉。
-				for hop := 0; hop < modelLimitDegradeHops; hop++ {
-					if d.Target == "" || activeFallbackTried[d.Target] ||
-						!h.allowedModel(realm, d.Target) || h.hiddenModel(realm, d.Target) {
-						break
-					}
-					log.Printf("model limit degrade: %s -> %s (realm %s): %s", curModel, d.Target, realm, d.Reason)
-					applyFallback(d.Target)
-					// 记下本轮实际用的模型：请求日志/归档要看到降级后的模型，
-					// 否则日志里会写着原模型，排查时对不上。
-					st.modelEff = curModel
-					d = tr.Decide(realm, curModel)
-					if d.Action != ratelimit.ActionDegrade {
-						break
-					}
-				}
 			}
+		}
+	}
+
+	if augment != nil {
+		if err := h.cfg.Upstream.CheckHostedInput(body, realm, curModel, chatBehavior(r.Context()).Policy); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			st.status, st.outcome = http.StatusBadRequest, reqlog.OutcomeHTTPError
+			return
+		}
+		body = augment(body, realm)
+		if r.Context().Err() != nil {
+			st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+			return
+		}
+		if int64(len(body)) > h.maxPayload() || h.cfg.Shape.overBudget(body) {
+			writeOpenAIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "augmented request exceeds the byte or image limit")
+			st.status, st.outcome = http.StatusRequestEntityTooLarge, reqlog.OutcomeHTTPError
+			return
 		}
 	}
 
@@ -2425,6 +2426,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 按模型的首字节策略（upstream.model_header_timeout_seconds）需要当前模型名。
 		chatMeta.Model = curModel
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+		if errors.Is(terr, upstream.ErrLossyConversion) {
+			// Local validation made no transport attempt. Keep the session and account healthy.
+			failKeepBinding(acct.UID)
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", upstream.ErrLossyConversion.Error())
+			st.status, st.outcome = http.StatusBadRequest, reqlog.OutcomeHTTPError
+			return
+		}
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
 		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
 		// （400ms、800ms 退避）；其它 4xx 一次都不重试。

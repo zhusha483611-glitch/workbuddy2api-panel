@@ -307,6 +307,17 @@ func TestAttemptMixedUsage(t *testing.T) {
 	}
 }
 
+func TestAttemptMalformedUsagePreservesFinishAndTotal(t *testing.T) {
+	var b attemptBody
+	b.consume([]byte(`data: {"usage":{"total_tokens":7}}
+data: {"choices":[{"finish_reason":"length"}],"usage":"unknown"}
+`))
+	v := b.timing
+	if v.Finish != "length" || v.TotalTokens == nil || *v.TotalTokens != 7 || v.Credit != nil {
+		t.Fatalf("timing=%+v", v)
+	}
+}
+
 func TestAttemptTail(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		s := "data: " + strings.Repeat("x", maxAttemptLine+1) + "\ndata: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\ndata: {\"usage\":{\"credit\":0.25}}"

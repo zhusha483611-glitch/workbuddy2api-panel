@@ -212,12 +212,7 @@ func (b *attemptBody) endLine() {
 			Choices []struct {
 				Finish string `json:"finish_reason"`
 			} `json:"choices"`
-			Usage struct {
-				Total      json.RawMessage `json:"total_tokens"`
-				Prompt     json.RawMessage `json:"prompt_tokens"`
-				Completion json.RawMessage `json:"completion_tokens"`
-				Credit     json.RawMessage `json:"credit"`
-			} `json:"usage"`
+			Usage json.RawMessage `json:"usage"`
 		}
 		if json.Unmarshal([]byte(part), &frame) != nil {
 			continue
@@ -225,7 +220,15 @@ func (b *attemptBody) endLine() {
 		if len(frame.Choices) > 0 && frame.Choices[0].Finish != "" {
 			b.timing.Finish = frame.Choices[0].Finish
 		}
-		u := frame.Usage
+		var u struct {
+			Total      json.RawMessage `json:"total_tokens"`
+			Prompt     json.RawMessage `json:"prompt_tokens"`
+			Completion json.RawMessage `json:"completion_tokens"`
+			Credit     json.RawMessage `json:"credit"`
+		}
+		if len(frame.Usage) == 0 || json.Unmarshal(frame.Usage, &u) != nil {
+			continue
+		}
 		if total := attemptNumber[int64](u.Total); total != nil && *total >= 0 {
 			b.timing.TotalTokens = total
 		} else if total == nil {

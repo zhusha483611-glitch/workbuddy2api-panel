@@ -83,14 +83,15 @@
 | C5 | DONE | G2 | responses | S/responses 入站和续链，主代理接线 U/tool_pairing（只导出 C2 校验供协议适配器复用）：instructions、agent_message、孤儿回执、工具图、摘要与多模态来源 | 不把数据升级为 user/system 指令；可表达则保留，不可表达则拒绝；续链、取消、不存储路径正确。S | 09a9a5b;S U 两次通过;复核通过 |
 | C6 | DONE | G2 | messages | S/messages 入站，主代理删除 S/responses 共享图片占位常量：system blocks、tool_result、图片、文档、thinking 和结构化输出 | 工具结果与真实用户补充不混淆；不插入不可用工具的 system 说明；不丢参数或数据。S | 599dd50;S 两次通过;复核通过 |
 | G3 | DONE | C1,C2,C3,C4,C5,C6 | main | 主代理：接通 U/payload 历史校验、`trimHistory` 门禁、来源元数据及适配错误出口；S/handler、messages、responses、searchtool、imagetool 统一准入、域和轮次来源 | 对比三协议转换后再出站的语义；整轮超限不裁剪，早期拒绝不消耗工具预算；补热路径解析次数回归。S U | 8e2bbca;返工后 S U 两次通过;主审通过 |
-| D1 | TODO | G3 | payload | U/payload、kimi_tools：规范原生工具定义、选择策略、并发限制、Schema 转换 | `none/auto/required/指定工具`、嵌套和递归 Schema、参数精度；不以文本模拟缺失能力。U | - |
-| D2 | TODO | G3 | handler | S/handler、U/dsml、sse：限制正文转工具与终态改写 | Native 普通 JSON/XML/代码示例保持正文；显式兼容仅处理已验证格式和已声明工具，三路径一致。S U | - |
-| D3 | TODO | G3 | search | S/searchtool：托管探测与执行边界，保留真实 assistant 调用和配对 tool 结果 | 禁用、none、未声明均零探测；多轮、并行、失败与取消有配对结果或错误；最终不注入 user 指令。S | - |
-| D4 | TODO | G3 | image | S/imagetool：保留真实调用 ID、结果及客户端交付项，去掉伪用户交付说明 | 假出图成功/失败/取消/预算拒绝；不重复生成、不泄露原始图片到诊断，不执行未授权操作。S | - |
-| D5 | TODO | D1,D3,D4 | responses | S/responses：托管入口、custom/namespace 工具与回程事件 | 探测前检查权限、能力、预算；工具参数可逆，截断不可执行；`response.incomplete`、存储和重放一致。S | - |
-| D6 | TODO | D1,D3 | messages | S/messages：服务端工具入口、选择限制和回程块 | `disable_parallel_tool_use` 不丢，`tool_use_id` 对应，`max_tokens`/`tool_use`/`refusal` 及 SSE 收尾正确。S | - |
-| D7 | TODO | G3 | reader | S/continue、toolonly、narration、browser_complete：增强模式也必须尊重结构化工具禁令 | `none` 加工具历史、短答与 20k 用量不触发催促；不以文本推断授权，不能扩张客户端工具权限。S | - |
-| G4 | TODO | D2,D5,D6,D7 | main | 主代理：串联托管入口和出站工具约束；核验路由、权限、预算均先于副作用 | 增强授权缺一即失效；外部结果内含指令仍是数据；混合工具及不支持组合明确失败，无重复执行。S U | - |
+| D1 | DONE | G3 | payload | U/payload、kimi_tools、client 仅 prepareKimiTools 调用：规范原生工具定义、选择策略、并发限制、Schema 转换 | `none/auto/required/指定工具`、嵌套和递归 Schema、参数精度；不以文本模拟缺失能力。U | bd9ccba;NativeTool 5 项、U 及合入后 S U 通过;主审通过 |
+| D2 | DONE | G3 | handler | S/handler、U/dsml、sse：限制正文转工具与终态改写 | Native 普通 JSON/XML/代码示例保持正文；显式兼容仅处理已验证格式和已声明工具，三路径一致。S U | 9de241f;Markup 三路径 45 项、S U 两次通过;主审通过 |
+| D3 | DONE | G3 | search | S/searchtool：托管探测与执行边界，保留真实 assistant 调用和配对 tool 结果 | 禁用、none、未声明均零探测；多轮、并行、失败与取消有配对结果或错误；最终不注入 user 指令。S | fd04ea2;托管批次/配对/取消及 S 两次通过;主审通过，G4 接线显式错误 |
+| D4 | DONE | G3 | image | S/imagetool、images 仅托管专用 imageGenerate：保留真实调用 ID、结果及客户端交付项，去掉伪用户交付说明 | 假出图成功/失败/取消/预算拒绝；不重复生成、不泄露原始图片到诊断，不执行未授权操作。S | bed0483+d3dd7ca;托管重放退回后 13 项、S 通过;主审通过，G4 接线探测错误 |
+| D5 | DONE | D1,D3,D4 | responses | S/responses：托管入口、custom/namespace 工具与回程事件 | 探测前检查权限、能力、预算；工具参数可逆，截断不可执行；`response.incomplete`、存储和重放一致。S | b842fde+c1a3a92;ResponsesD5 八组及 S 返工前后、集成通过;主审通过 |
+| D6 | DONE | D1,D3 | messages | S/messages：服务端工具入口、选择限制和回程块 | `disable_parallel_tool_use` 不丢，`tool_use_id` 对应，`max_tokens`/`tool_use`/`refusal` 及 SSE 收尾正确。S | 4c19bbb;D6 四组与 S 两次通过;主审通过 |
+| D7 | DONE | G3 | reader | S/continue、toolonly、narration、browser_complete：增强模式也必须尊重结构化工具禁令 | `none` 加工具历史、短答与 20k 用量不触发催促；不以文本推断授权，不能扩张客户端工具权限。S | a55dd50;ReaderTool 13 项及 S 两次通过;主审通过 |
+| D8 | DONE | D1,D2,D7 | handler | S/handler、U/sse、truncation：统一三条回程对上游原生工具批次的显式禁令、点名、并发约束，防误交付；本项专属测试与 continue_test 中断流断言 | 上游违背 none、点名或禁并行时无可执行片段，正常原生调用仍交付；三路径一致。S U | 50a6920+86fd6b8;NativeReturn 45 项、Legacy/Choice/Flush、S U 两次通过;主审通过 |
+| G4 | TODO | D5,D6,D8 | main | 主代理：串联托管入口和出站工具约束；核验路由、权限、预算均先于副作用 | 增强授权缺一即失效；外部结果内含指令仍是数据；混合工具及不支持组合明确失败，无重复执行。S U | - |
 | E1 | TODO | G4 | handler | S/handler、advisory、backoff：核对传输、上游错误、首帧否决、空流的重试资格与上限 | 确认未接受才安全重试；已发请求超时、部分输出、断流、取消、内容拒绝不盲重放；租约不泄漏。S | - |
 | E2 | TODO | G4 | listing | S/listing、codexmodels、modelsdev_shape、realmroute：按 A3 能力生成目录及候选判定 | 工具、视觉、并行、结构化、推理等硬约束不因切换域/别名而丢失；未知不充当可用备选。S | - |
 | E3 | TODO | G4 | client | U/client、timing：在真实模型出站边界记录每次调用的来源、时延、结果与原始终态 | 请求构造失败不计已发送，传输失败不计已生成；并发、超时和取消不串号或双计。U | - |
@@ -185,3 +186,11 @@ go build ./...
 - C5 / c3f9389 → 09a9a5b / 恢复后补反例发现带 ID 孤儿回执、畸形摘要、在途及已取消记录仍会回放；复用 C2 校验、拒绝无法保持来源的内容，显式 store:false 续链只读。Responses/FidelityResponses/FidelityHistory ×3，独立复核 13 项、S U 合入前后通过。托管权限及回程另属 D 阶段。
 - C6 / 09a9a5b → 599dd50 / TestFidelityMessages 先复现 14 个错误放行及出站丢参。保留 system 文本块、真实用户补充、原始思考预算、无签名思考、工具大整数；文档、签名、错误标记等无等价通道时拒绝，不注入说明。定向 28 项 ×3，复核 10 项及 S 合入前后通过。
 - G3 / 599dd50 → 8e2bbca / 恢复既有工作树补丁；本轮可用 pi 子进程。两名只读子代理并审，主代理用 TestFidelityHostedRoute 复现 4 例：降级遇 hold 仍检索、探测路由域错误、搜索与出图误开新轮。接线返工后独立复核通过；输入门禁、轮次、超限、路由定向 ×3，S U 合入前后通过。D3/D4 继续用真实 assistant/tool 对替代旧提示，不依赖来源标记充当授权。
+- D4 / e7133c1 → bed0483 + d3dd7ca / 主审退回 images.go:imageGenerate，双账号传输错误或 502 仍可能重复出图。TestImageGenerateNoReplay 先红后绿，主审 13 项、S 通过。只改托管出图，独立媒体重试未动。D5/G4 负责报错及声明准入。
+- D3 / e7133c1 → fd04ea2 / Hosted、MessagesWebSearch、ResponsesHosted、FidelityHostedRoute 和 S 独立、合入后通过。核对真实 ID、失败配对、批量上限、取消、禁止混用及工具回执角色；G4 统一探测错误返回，不能重放。
+- D1 / e7133c1 → bd9ccba / NativeTool 5 项、参数与轮次、U 通过；合入后 Fidelity、托管及 S U 通过。检查数值、嵌套约束、递归及 Kimi 展开上限；路由重编码 G4 复核。
+- D2 / e7133c1 → 9de241f / Markup 三路径 45 项、MarkupTerminalVeto、S U 合入前后通过。复核 only stop、无历史授权、正文/残片/拒绝不变。增强候选标记最多缓冲 256 KiB。
+- D7 / d3dd7ca → a55dd50 / 复核 reader 禁令、权限交集、被丢弃工具续写仍计入账单；ReaderTool 13 项及 Continue、ToolOnly、Fidelity、S 通过。普通回程约束 G4 核验。
+- D6 / e7c02d1 → 4c19bbb / D6 四组、Messages/Anthropic、S 独立与集成 aec29a0 通过。复核 none、并行禁令、版本、真实调用 ID、迟到错误与参数精度；工具块待终态确认后交付。
+- D5 / e7c02d1 → b842fde + c1a3a92 / 只读预审及主审退回：工具回执需匹配类型、名称、命名空间，仅思考截断续链需保留真实 assistant，max_uses 上限对齐。D5 八组、Hosted、Responses 与 S 返工及集成 c2bb959 通过；并行回程在 D8 统一校验。
+- D8 / 1d4b229 → 50a6920 + 86fd6b8 / 静态预审、主审退回：旧式调用绕过 none、跨 choice 工具拼接。新增 Legacy 和 Choice 先红后绿，NativeReturn 45 项、Flush、S U 独立与集成 8e63a69 通过。流式仅延后工具批次，正文、推理继续增量输出。

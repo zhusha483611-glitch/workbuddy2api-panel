@@ -73,6 +73,114 @@ func prepareKimiTools(body []byte, realm string) []byte {
 	return out
 }
 
+// Only CN Kimi requires nested refs to be expanded. Other models accept
+// nested (including recursive) definitions but reject a root $ref.
+func mapChatSchema(params map[string]any, kimi bool, budget *int) bool {
+	_, rootRef := params["$ref"]
+	if !kimi && !rootRef {
+		return true
+	}
+	defs, _ := params["$defs"].(map[string]any)
+	out, ok := expandChatSchema(params, defs, kimi, 0, budget)
+	if !ok {
+		return false
+	}
+	clear(params)
+	for k, v := range out {
+		params[k] = v
+	}
+	return true
+}
+
+// Always copy referenced nodes: the same definition can be used with different
+// siblings. Reject collisions rather than silently overriding either constraint.
+func expandChatSchema(node, defs map[string]any, kimi bool, depth int, budget *int) (map[string]any, bool) {
+	if depth > 64 || *budget <= 0 {
+		return nil, false
+	}
+	*budget--
+	out := make(map[string]any)
+	if raw, present := node["$ref"]; present {
+		// Flattening sibling assertions can change scope (e.g. additionalProperties).
+		for k := range node {
+			switch k {
+			case "$ref", "$defs", "$schema", "title", "description", "default", "examples":
+			default:
+				return nil, false
+			}
+		}
+		ref, _ := raw.(string)
+		name, local := strings.CutPrefix(ref, "#/$defs/")
+		if !local || strings.ContainsAny(name, "/%") {
+			return nil, false
+		}
+		name = strings.ReplaceAll(strings.ReplaceAll(name, "~1", "/"), "~0", "~")
+		target, ok := defs[name].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		out, ok = expandChatSchema(target, defs, kimi, depth+1, budget)
+		if !ok {
+			return nil, false
+		}
+	}
+	for k, v := range node {
+		if k == "$ref" || kimi && k == "$defs" && depth == 0 {
+			continue
+		}
+		if _, conflict := out[k]; conflict || k == "$id" || k == "$dynamicRef" || kimi && k == "$defs" {
+			return nil, false
+		}
+		if kimi {
+			var ok bool
+			v, ok = expandChatChildren(v, defs, schemaContainerKeys[k], schemaDataKeys[k], depth+1, budget)
+			if !ok {
+				return nil, false
+			}
+		}
+		out[k] = v
+	}
+	return out, true
+}
+
+// Property names and literal data aren't keywords. Count data against the
+// expansion budget too, without interpreting a literal "$ref" as a reference.
+func expandChatChildren(value any, defs map[string]any, container, data bool, depth int, budget *int) (any, bool) {
+	if depth > 64 || *budget <= 0 {
+		return nil, false
+	}
+	*budget--
+	switch v := value.(type) {
+	case map[string]any:
+		if !container && !data {
+			return expandChatSchema(v, defs, true, depth, budget)
+		}
+		out := make(map[string]any)
+		for key, child := range v {
+			x, ok := expandChatChildren(child, defs, false, data, depth+1, budget)
+			if !ok {
+				return nil, false
+			}
+			out[key] = x
+		}
+		return out, true
+	case []any:
+		if len(v) > *budget {
+			return nil, false
+		}
+		out := make([]any, len(v))
+		for i, child := range v {
+			x, ok := expandChatChildren(child, defs, false, data, depth+1, budget)
+			if !ok {
+				return nil, false
+			}
+			out[i] = x
+		}
+		return out, true
+	}
+	return value, true
+}
+
 // Cyclic schemas cannot be inlined; retain the local proxy's empty-schema
 // fallback. Depth is bounded so an adversarial schema cannot exhaust the stack.
 func inlineKimiSchema(node any, defs map[string]any, seen map[string]bool, depth int) any {

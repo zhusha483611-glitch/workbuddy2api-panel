@@ -60,6 +60,23 @@ type Config struct {
 	QueueSize     int
 }
 
+// Fidelity is an immutable request summary, not a transcript. A nil summary denotes
+// an older event. A missing usage value means unknown, never a measured zero.
+type Fidelity struct {
+	UpstreamCalls    int      `json:"upstream_calls"` // model HTTP attempts, not accepted generations
+	TransportRetries int      `json:"transport_retries"`
+	SemanticRetries  int      `json:"semantic_retries"`
+	ProbeCalls       int      `json:"probe_calls"`
+	HostedToolCalls  int      `json:"hosted_tool_calls"`
+	UpstreamMs       int64    `json:"upstream_ms"` // cumulative time to response headers
+	OriginalFinish   string   `json:"original_finish,omitempty"`
+	ReturnedFinish   string   `json:"returned_finish,omitempty"`
+	Changes          []string `json:"changes,omitempty"`        // gateway-defined reason codes only
+	VisibleTokens    *int64   `json:"visible_tokens,omitempty"` // client response usage.total_tokens
+	BilledTokens     *int64   `json:"billed_tokens,omitempty"`  // sum of reported segment totals
+	MissingUsage     int      `json:"missing_usage"`            // segments whose total is not known
+}
+
 // Event 是一条脱敏请求记录。Account 只保存“昵称(uid8)”标签，不保存完整 UID。
 //
 // ClientIP / UserAgent 是**调用来源**：面板「运行日志」用它回答"这条请求是谁打进来的"。
@@ -128,7 +145,8 @@ type Event struct {
 	// Context 本轮请求的会话上下文（system + messages，或出图/embedding 的 prompt），
 	// 由 logging.request_archive_context 决定是否填充（缺省关，空则省略）。
 	// 这是用户数据：默认不开，开了等于把提示词落到 state 目录的归档文件里。
-	Context json.RawMessage `json:"context,omitempty"`
+	Context  json.RawMessage `json:"context,omitempty"`
+	Fidelity *Fidelity       `json:"fidelity,omitempty"`
 }
 
 // Filter 用于从归档中筛选最近记录。字符串字段一律「包含」匹配（大小写不敏感），

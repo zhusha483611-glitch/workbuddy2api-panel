@@ -181,6 +181,31 @@ func TestResponsesImageToolStreamDisconnectIs499(t *testing.T) {
 	}
 }
 
+func TestImageGenerateNoReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		err    error
+	}{
+		{"transport", 0, io.ErrUnexpectedEOF},
+		{"5xx", http.StatusBadGateway, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &pipeFake{imgResp: func(n int) (int, string, error) {
+				if n > 1 {
+					return 200, pipeImageOK, nil
+				}
+				return tc.status, `{"code":502,"msg":"bad gateway"}`, tc.err
+			}}
+			h := f.handler("c1", "c2")
+			data, err := h.imageGenerate(context.Background(), map[string]any{"prompt": "x"})
+			if n := f.imgCalls.Load(); n != 1 || err == nil || data != nil {
+				t.Fatalf("应保留首次失败且不重放：出图 %d 次，err=%v", n, err)
+			}
+		})
+	}
+}
+
 // 缺陷 3a：代理池不可用与账号无关，出图第一次遇到就停，不轮完全部账号。
 func TestImageGenerateStopsOnProxyError(t *testing.T) {
 	f := &pipeFake{imgResp: func(int) (int, string, error) {

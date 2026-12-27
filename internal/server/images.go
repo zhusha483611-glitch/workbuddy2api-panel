@@ -241,7 +241,7 @@ func (h *Handler) imageModel(model string) (string, string, error) {
 
 // imageGenerate 网关侧出一次图：选号 → 出图 → 记账，返回上游原始回执（图片链接在
 // data[].url 里）。托管 image_generation 工具的执行器走这里（见 imagetool.go），
-// 与 HTTP 入口共享模型口径、选号重试与记账口径。
+// 与 HTTP 入口共享模型、选号与记账口径，但托管出图不换号重放。
 //
 // 流水行自成一行，带该 Responses 请求的 rid/IP/UA 以便对账；不碰 tr.stat（那是对话
 // 本身的统计对象，归 chatCompletions）。客户端断连后不再起新的出图尝试；已经发出去的
@@ -266,52 +266,42 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bare)
 	}
-	tried := map[string]bool{}
-	var lastErr error
-	for attempt := 0; attempt < imageAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			lastErr = err
-			break
-		}
-		a := h.cfg.Pool.PickExcludingForRealmCost(tried, bare, realm, imageCostEstimate)
-		if a == nil {
-			break
-		}
-		tried[a.UID] = true
-		st.uid, st.nick, st.attempts = a.UID, a.Nickname, attempt+1
-		data, ierr := h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
-		if ierr != nil {
-			lastErr = ierr
-			if proxypool.IsError(ierr) {
-				break // 代理池不可用与账号无关，换号只会重复同样的失败（同 images）
-			}
-			var ue *upstream.Error
-			if errors.As(ierr, &ue) {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
-				if requestLevelFailFastKind(ue.Kind) {
-					if ue.Kind == upstream.ErrModelMissing && h.cfg.Upstream != nil {
-						h.cfg.Upstream.MarkModelGone(realm, bare)
-					}
-					// 与账号无关的错误：换号必然同样失败
-					st.status, st.outcome = max(ue.Status, http.StatusBadRequest), "http_error"
-					return nil, ierr
-				}
-			}
-			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, ierr)
-			continue
-		}
+	if err := ctx.Err(); err != nil {
+		st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+		return nil, err
+	}
+	a := h.cfg.Pool.PickExcludingForRealmCost(nil, bare, realm, imageCostEstimate)
+	if a == nil {
+		st.status = http.StatusBadGateway
+		return nil, fmt.Errorf("没有可用的 %s 账号", realm)
+	}
+	st.uid, st.nick, st.attempts = a.UID, a.Nickname, 1
+	// 传输失败或 5xx 也可能已经扣费，不能换号再生成。
+	data, err := h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
+	if err == nil {
 		recordImageUsage(h, st, realm, a.UID, bare, modelRate, data, req, st.start)
 		return data, nil
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("没有可用的 %s 账号", realm)
+	if !proxypool.IsError(err) {
+		var ue *upstream.Error
+		if errors.As(err, &ue) {
+			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
+			if requestLevelFailFastKind(ue.Kind) {
+				if ue.Kind == upstream.ErrModelMissing {
+					h.cfg.Upstream.MarkModelGone(realm, bare)
+				}
+				st.status, st.outcome = max(ue.Status, http.StatusBadRequest), "http_error"
+				return nil, err
+			}
+		}
+		log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, st.attempts, err)
 	}
 	if ctx.Err() != nil {
 		st.status, st.outcome = 499, reqlog.OutcomeInterrupted // 客户端走了，不算上游故障
 	} else {
 		st.status = http.StatusBadGateway
 	}
-	return nil, lastErr
+	return nil, err
 }
 
 // requestLevelFailFastKind 报告该类上游错误是否与账号无关（换号必然同样失败）。

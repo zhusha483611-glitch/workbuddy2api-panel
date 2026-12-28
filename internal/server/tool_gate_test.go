@@ -57,6 +57,7 @@ func TestFidelityToolGate(t *testing.T) {
 	for _, mode := range []string{"passthrough", "custom", "append"} {
 		t.Run("precision_"+mode, func(t *testing.T) {
 			h, requests := fidelityHandler(t, false, sseOK)
+			e5Catalog(t, h.cfg.Upstream, `{"id":"real","supportsToolCall":true}`)
 			h.cfg.Policy, h.cfg.PromptMode, h.cfg.PromptText = livecfg.Prompt, mode, "rules"
 			h.cfg.Live.Store(livecfg.Snapshot{ModelAliases: livecfg.NormalizeModelAliases([]string{"alias=real"})})
 			fidelityPost(t, h, "/v1/chat/completions", chat)

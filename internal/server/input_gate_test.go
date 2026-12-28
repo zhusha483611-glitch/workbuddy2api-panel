@@ -98,7 +98,7 @@ func TestFidelityHostedRoute(t *testing.T) {
 		}
 	})
 	t.Run("global preference", func(t *testing.T) {
-		f := &routeFake{cnCatalog: routeCatalog("model-a"), globalEnabled: true}
+		f := &routeFake{cnCatalog: `{"code":0,"data":{"models":[{"id":"model-a","supportsToolCall":true}]}}`, globalEnabled: true}
 		h := routeTestHandler(t, f, nil, nil, true)
 		h.cfg.Live.Store(livecfg.Snapshot{BareRealm: "global"})
 		h.cfg.Policy = livecfg.HostedSearch

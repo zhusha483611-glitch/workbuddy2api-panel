@@ -795,8 +795,10 @@ func (h *Handler) capacity(w http.ResponseWriter, r *http.Request) {
 	}
 
 	realm, bareModel := resolveModel(model)
-	if target, ok := h.modelAlias(realm, bareModel); ok && target != "" {
-		realm, bareModel = resolveModel(target)
+	if bareModel == model {
+		if target, ok := h.modelAlias(realm, bareModel); ok && target != "" {
+			realm, bareModel = resolveModel(target)
+		}
 	}
 	modelAvailable, poolAvailable := h.cfg.Pool.CapacityForModel(bareModel, realm)
 	if h.hiddenModel(realm, bareModel) {
@@ -1395,11 +1397,14 @@ func (h *Handler) admitBudget(w http.ResponseWriter) bool {
 	return false
 }
 
-// 模型降级后的「实际模型」按**线协议原值**记：to 就是 applyFallback 写进出站 body 的
-// 那个字符串（带不带域前缀都以它为准）。不要在这里自造 realm 前缀——请求侧的 st.model 取
-// 客户端/别名解析后的原值（通常是裸名），单边补前缀会让流水行与面板变成
-// 「deepseek-v4.1-flash->cn:deepseek-v4-flash」这种两端对不上的写法；域前缀在模型目录、
-// 模型锁、请求记录里本来就另有各存的字段，不属于 model_eff 的职责。
+func rewriteChatModel(body []byte, model string) ([]byte, error) {
+	var obj map[string]any
+	if err := decodeRequestObject(body, &obj); err != nil {
+		return nil, err
+	}
+	obj["model"] = model
+	return json.Marshal(obj)
+}
 
 func toolsForbidden(choice any) bool {
 	if obj, ok := choice.(map[string]any); ok {
@@ -1483,13 +1488,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		// an empty model id and turning a harmless omission into 400
 		// model_unavailable. Requests that name a model are untouched.
 		peek.Model = "auto"
-		var obj map[string]any
-		if decodeRequestObject(body, &obj) == nil {
-			obj["model"] = "auto"
-			if nb, merr := json.Marshal(obj); merr == nil {
-				body = nb
-			}
+		next, err := rewriteChatModel(body, peek.Model)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid model request")
+			return
 		}
+		body = next
 	}
 	// 会话上下文（面板「请求事件日志」展开看）：/messages 与 /responses 都先转成
 	// chat 体再进来，所以这一处就覆盖三条入站协议。开关关时为零值 nil，不落盘。
@@ -1510,58 +1514,29 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	// 只对这类请求生效——客户端明确点名 cn:/global: 的不改写（点名就是意图）。
 	bareFromClient := bareModel == peek.Model
 
-	// models.aliases 映射（issue #30）：客户端名命中映射 → 出站/选号/effort 全部
-	// 改用目标名，realm 也按目标重解析（别名值可带前缀跨域指向）。
-	// 放在 hidden 检查**之前**：被映射到的目标仍受黑名单约束，别名不能绕过隐藏。
-	// 出站 body 同步重写顶层 model（prepareBody 的 normalizeModelName 只剥前缀，
-	// 不认识别名——名字必须在这里就换掉）。未命中 → body 一个字节不动（现状零回归）。
-	// modelEcho 非空 = 本请求走了映射，响应侧（SSE 帧 / 聚合体）把 model 覆写回
-	// 客户端原发名——严格校验「响应 model == 请求 model」的客户端不会当场报错。
-	// routeModel = 选号/粘性/账本使用的模型名（映射后为真实名，可带 realm 前缀）。
-	modelEcho := ""
-	routeModel := peek.Model
-	// models.routes 模型路由（对齐上游 #20）：把客户端发的裸模型名按规则改到指定
-	// 域/模型。只吃裸名请求——客户端写了 cn:/global: 前缀就是点名，路由不介入
-	// （与 bare_realm 同一条不变量）；空 model 回落出的 "auto" 也不接管，否则没写
-	// model 的客户端会被规则改到别的模型上。
-	//
-	// 放在 aliases 之前、命中后整段跳过别名：两套映射同时生效时「先改名还是先改道」
-	// 在 map 无序 + 通配下无法自解释，运维看到的规则和实际出站会对不上。
-	// 改写后 realm/bareModel/routeModel 一起更新——选号、粘性键、账本、出站 body
-	// 全部走新名字；白/黑名单检查在下方，检查对象也是新名字（绕过不了）。
-	routed := false
-	if bareFromClient && bareModel != "auto" {
-		if target, ok := h.routeModelTarget(bareModel); ok && target != "" {
-			var obj map[string]any
-			if decodeRequestObject(body, &obj) == nil {
-				if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
-					obj["model"] = target
-					if nb, merr := json.Marshal(obj); merr == nil {
-						body = nb
-						realm, bareModel = resolveModel(target)
-						routeModel = target
-						routed = true
-						log.Printf("INFO: [server] model route applied: %s -> %s", peek.Model, target)
-					}
-				}
+	// 所有候选都用同一份改写前的请求；托管声明已由协议适配器取出。
+	original := body
+	candidate := func(domain, name string) bool {
+		return h.candidateAllowed(domain, name, original, augment != nil)
+	}
+	// 显式域前缀钉死模型。裸名路由优先于别名，只有别名回显客户端名。
+	modelEcho, routeModel := "", peek.Model
+	if bareFromClient {
+		var target string
+		if bareModel != "auto" {
+			target, _ = h.routeModelTarget(bareModel)
+		}
+		if target == "" {
+			target, _ = h.modelAlias(realm, bareModel)
+			if target != "" {
+				modelEcho = peek.Model
 			}
 		}
-	}
-	if !routed {
-		if aliasTarget, aliased := h.modelAlias(realm, bareModel); aliased && aliasTarget != "" {
-			var obj map[string]any
-			if decodeRequestObject(body, &obj) == nil {
-				if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
-					obj["model"] = aliasTarget
-					if nb, merr := json.Marshal(obj); merr == nil {
-						body = nb
-						realm, bareModel = resolveModel(aliasTarget)
-						modelEcho = peek.Model
-						routeModel = aliasTarget
-						log.Printf("INFO: [server] model alias applied: %s -> %s", peek.Model, aliasTarget)
-					}
-				}
-			}
+		if target != "" {
+			realm, bareModel = resolveModel(target)
+			routeModel = target
+		} else if preferred := h.bareRealmRoute(bareModel); preferred != realm && candidate(preferred, bareModel) {
+			realm = preferred
 		}
 	}
 	// 模型降级（pool.model_fallback）：curModel 是**本轮实际使用**的模型，初值 = 客户端
@@ -1576,13 +1551,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	//     一次 6004，限流页也把额度记在错模型上）。降级目标本身没被上游拒绝前不会被
 	//     冷却——applyErrorPolicy 只在**收到错误之后**才调用。
 	curModel := bareModel
-	// 裸名域偏好（issue #320）：客户端发的是裸名、别名/路由也没接管时，按
-	// models.bare_realm 重选域。默认档（空/cn）bareRealmRoute 原样返回 cn，行为零变化；
-	// 选出 global 时 realm 与粘性键都要跟上（见下方 stickyModel），出站 body 剥前缀后
-	// 上游只认裸名，不受影响。别名接管的目标自带域指向，偏好不再介入。
-	if bareFromClient && modelEcho == "" && !routed {
-		realm = h.bareRealmRoute(bareModel)
-	}
 	// poolQuotaPair：deepseek-v4.1-flash → deepseek-v4-flash 这一对额外要求「本域账号
 	// 全部处于该模型的 6004 冷却中」才降级（issue #306）。v4.1 的免费窗口是按账号 24h
 	// 各算各的，一个号用完不等于全池用完——只为它降级会把别的号还留着的额度作废。
@@ -1607,39 +1575,40 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	// 账号的表；还没选号（本地预检查）或暂时选不到号时沿用上一张表。这样既不会
 	// 让 A 试过的备用模型挡住 B，也不会在 6004 多级降级里 A→B→A 打转。
 	activeFallbackTried := fallbackTriedFor("")
-	// fallbackTo 返回**原请求模型** bareModel 的等价模型（未配置 / 已试过 / 自指 → 空）。
-	// 链必须锚在 bareModel，而不是 curModel：多级降级后 curModel 已经是链上的目标，
-	// 再拿它查链会查不到（目标模型通常没有自己的链），于是“先换模型”走完一级就原地
-	// 打转。原模型 M 的链是整轮唯一的降级路线；activeFallbackTried 负责防环。
-	fallbackTo := func() string {
-		// on_hit=hold 的语义是“全满直接 429，不使用备用模型”。这份策略必须同时约束
-		// 上游 6004 的链，否则面板把备用模型置灰、后端却仍会偷偷改道，形成隐藏行为。
-		if tr := h.cfg.ModelLimits; tr != nil {
-			if row, ok := tr.RowOf(realm, bareModel); ok && row.OnHit == ratelimit.OnHitHold {
-				return ""
-			}
+	// 降级不换账号域。先剥同域前缀，避免能力、名单、冷却和去重使用不同的键。
+	fallbackCandidate := func(target string) string {
+		domain, name := resolveModel(target)
+		if !bareFromClient || (target != name && domain != realm) || name == "" || name == bareModel || name == curModel || activeFallbackTried[name] {
+			return ""
 		}
-		tried := activeFallbackTried
-		// 当前模型也算“已经走过”：B 第一次在 m2 上 6004 时，B 的去重表是空的，
-		// 链的第一项正好是 m2；只有把 m2 放进查询用的临时表，NextChainTarget
-		// 才会继续返回 m3，而不是被 to == curModel 判空后误以为链已走完。
-		chainTried := tried
-		if !chainTried[curModel] {
-			chainTried = make(map[string]bool, len(tried)+1)
-			for k := range tried {
-				chainTried[k] = true
-			}
-			chainTried[curModel] = true
+		if !h.allowedModel(realm, name) || h.hiddenModel(realm, name) || !candidate(realm, name) {
+			return ""
 		}
-		// 一、模型限流映射的策略链优先：它是运维在面板上对「这个模型额度用尽后该去哪」的
-		// 显式声明，比全局 model_fallback 表更精确（可带域前缀、可写倍率备注）。
-		// 白/黑名单过滤不因来源而放松 —— 链上指到禁用模型就当该环不成立，继续走老表，
-		// 而不是把用户硬送到一个不许用的模型上。
-		if tr := h.cfg.ModelLimits; tr != nil {
-			if to := tr.NextChainTarget(realm, bareModel, chainTried); to != "" && to != curModel &&
-				h.allowedModel(realm, to) && !h.hiddenModel(realm, to) {
+		return name
+	}
+	chainTarget := func(model string, local bool) string {
+		steps, source := h.cfg.ModelLimits.ChainOf(realm, model)
+		// 价格推断的自动链不是对点名模型的替换授权。
+		if peek.Model != "auto" && source != ratelimit.ChainSourceManual && source != ratelimit.ChainSourceFallback {
+			return ""
+		}
+		for _, step := range steps {
+			if to := fallbackCandidate(step.Model); to != "" && (local || h.cfg.ModelLimits.Decide(realm, to).Action == "") {
 				return to
 			}
+		}
+		return ""
+	}
+	fallbackTo := func() string {
+		if !bareFromClient || augment != nil {
+			return ""
+		}
+		// 策略链锚在原模型；hold 和只观测均不允许通过旧表绕过。
+		if row, ok := h.cfg.ModelLimits.RowOf(realm, bareModel); ok && row.OnHit != ratelimit.OnHitDegrade {
+			return ""
+		}
+		if to := chainTarget(bareModel, false); to != "" {
+			return to
 		}
 		// 二、退回 pool.model_fallback 表（老机制，语义不变）。
 		if h.cfg.ModelFallback == nil {
@@ -1660,7 +1629,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		if to == "" {
 			to = m[curModel]
 		}
-		if to == "" || to == curModel || tried[to] || !h.allowedModel(realm, to) || h.hiddenModel(realm, to) {
+		to = fallbackCandidate(to)
+		if to != "" && h.cfg.ModelLimits.Decide(realm, to).Action != "" {
 			return ""
 		}
 		return to
@@ -1672,30 +1642,22 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		if to == "" || to == curModel {
 			return false
 		}
-		curModel = to
-		// 出站 body 重写：上游必须收到等价模型名。与上方 models.aliases 同一手法
-		// （解析 → 改顶层 model → 重序列化），保持单一路径、避免两套改写逻辑漂移。
-		// 解析失败时不动 body —— 那说明请求体本就不是合法 JSON，后续会按原样失败。
-		var obj map[string]any
-		if decodeRequestObject(body, &obj) == nil {
-			obj["model"] = to
-			if nb, merr := json.Marshal(obj); merr == nil {
-				body = nb
-			}
+		next, err := rewriteChatModel(body, to)
+		if err != nil {
+			return false
 		}
+		body, curModel = next, to
 		return true
 	}
 	// applyFallback 把本轮模型切到等价模型，并记下「这个账号已经试过这个目标」。
 	// 只改 curModel —— bareModel 保持原模型（日志里的「原模型 -> 等价模型」、提示语、
 	// 路由显示都用它）；记账与冷却都跟着 curModel，见上。
 	applyFallback := func(to string) bool {
-		if to == "" {
+		if !setOutboundModel(to) {
 			return false
 		}
 		activeFallbackTried[to] = true
-		// 这里不打日志：三个调用点的措辞不一样（6004 冷却、无号可接、本地配额降级），
-		// 各自打自己的那行，免得这里写死一种原因把别的场景说错。
-		return setOutboundModel(to)
+		return true
 	}
 	modelRate := ""
 	if h.cfg.Upstream != nil {
@@ -1703,9 +1665,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	}
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
-	// routeModel：映射请求显示真实路由名（别名 INFO 行已记录 客户端名 -> 真实名，
-	// 两行合看即全链路；流水行与账本/上游口径一致，运维排查不用做心算翻译）。
-	st := newChatStat(time.Now(), routeModel, peek.Stream, h.budget)
+	st := newChatStat(time.Now(), peek.Model, peek.Stream, h.budget)
 	// 等上游首帧期间向客户端补 SSE 注释帧（见 upstream/headkeepalive.go）：大上下文 TTFB
 	// 可达 3~6 秒，而 StreamHint 首帧否决窗口内一个字节都不写，客户端会把它当
 	// 「连接僵死」自行放弃（线上实测四次零内容中断全落在 3.46~4.09s）。
@@ -1750,6 +1710,21 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		return
 	}
 
+	if routeModel != peek.Model {
+		if (realm != "cn" || bareModel != peek.Model) && !candidate(realm, bareModel) {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "mapped model cannot satisfy the requested capabilities")
+			st.status, st.outcome = http.StatusBadRequest, reqlog.OutcomeHTTPError
+			return
+		}
+		next, err := rewriteChatModel(body, routeModel)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid model request")
+			st.status, st.outcome = http.StatusBadRequest, reqlog.OutcomeHTTPError
+			return
+		}
+		body = next
+	}
+
 	// 11140 风控连坐暂停（restrict.go）：本域同一窗口里已经有多个账号被上游判「异常行为」，
 	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
 	if d := h.restrict.remaining(realm); d > 0 {
@@ -1787,13 +1762,11 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			}
 			// Every hop must pass the same quota check before any hosted side effect.
 			for hop := 0; d.Action == ratelimit.ActionDegrade && hop < modelLimitDegradeHops; hop++ {
-				if d.Target == "" || activeFallbackTried[d.Target] ||
-					!h.allowedModel(realm, d.Target) || h.hiddenModel(realm, d.Target) {
+				from := curModel
+				if !applyFallback(chainTarget(from, true)) {
 					break
 				}
-				log.Printf("model limit degrade: %s -> %s (realm %s): %s", curModel, d.Target, realm, d.Reason)
-				applyFallback(d.Target)
-				st.modelEff = curModel
+				log.Printf("model limit degrade: %s -> %s (realm %s): %s", from, curModel, realm, d.Reason)
 				d = tr.Decide(realm, curModel)
 			}
 			if d.Action == ratelimit.ActionHold || d.Action == ratelimit.ActionDegrade {
@@ -1902,31 +1875,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	// stickyModel 粘性分配用的模型名：裸名域偏好选出 global 时必须带上前缀——
 	// 粘性闭包（realmAwareAvailableForModel）按模型名前缀分池，裸名会被解析成 cn
 	// 而从 CN 集合里分配，和实际出站域不符，每个请求都会「解绑 → 重绑」空转。
-	stickyModel := routeModel
-	if realm == "global" && stickyModel == bareModel {
-		stickyModel = "global:" + bareModel
-	}
 	stickyUID := ""
-	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：仅当本次确实存在窗口内
-	// 到期候选、选号会走硬路由时才绕过会话粘性；窗口内无候选时会回退普通加权/策略
-	// 路由，粘性照常解析/生效（不再因为开关开启就全程禁用粘性）。请求成功仍照常
-	// Bind（粘性跟随最终成功号），硬路由结束后可直接接回最近暖号。
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
-		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
-		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
-		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
-		// 可用性口径判绑定，别名名不在任何账本里。
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
-			stickyUID = uid
-		}
-	}
-	// 降级换模型后按新模型重解析粘性（issue #407）：全池原模型 6004 时上面的
-	// ResolveForModel 可用集合为空 → stickyUID 空，降级模型上每轮加权随机选号
-	// （报告实测：同一会话降级后 423 个请求切号 278 次）。降级真正改掉 curModel
-	// 的两个入口（tryPoolQuotaFallback / 无号降级分支）按新模型重解析：绑定号对
-	// 降级模型仍可用 → 原地保号；不可用 → 重新分配并重绑，与「一开始就请求
-	// 降级模型」的粘性语义一致。model-first 同账号重试路径刻意不调：那里的既定
-	// 语义是 sticky 保持、不重绑。
 	stickyModelFor := func(m string) string {
 		if realm == "global" && !strings.Contains(m, ":") {
 			return "global:" + m
@@ -1947,6 +1896,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			stickyUID = uid
 		}
 	}
+
+	resolveSticky() // 本地主动降级也按实际模型解析，与 6004 后重选一致。
 
 	// 轮级聚合键：按 body 里最后一条 user 消息派生（同轮内所有上游调用同键，
 	// 换 user 消息换键）。#170 起带会话键的客户端也统一走轮级（对齐官方桌面 CLI
@@ -2172,8 +2123,21 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		chatMeta.RootRequestID = session.RequestIDForKey("root:" + sessKey)
 	}
 
+	// 不把尚未出站（如本地配额拒绝）的候选记成实际模型。
+	noteModel := func() {
+		st.modelEff = ""
+		if curModel != bareModel {
+			st.modelEff = curModel
+			st.noteChange("model_fallback")
+		} else if routeModel != peek.Model || bareFromClient && realm != "cn" {
+			st.modelEff = curModel
+		}
+	}
 	// Bind the session to the account that actually answered, including a terminal probe.
 	noteSuccess := func(uid string) {
+		if st.modelEff != "" {
+			w.Header().Set("X-Wb-Model", realm+":"+st.modelEff)
+		}
 		h.cfg.Pool.NoteSuccess(uid)
 		w.Header().Set("X-Wb-Account", uid)
 		// Success clears 11102 for this model, not an independent 6004 cooldown.
@@ -2246,6 +2210,9 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		chatMeta.MaxPreparedBytes = h.hostedByteLimit()
 		ctx := context.WithValue(r.Context(), hostedMetaKey{}, hostedMeta{chat: chatMeta, stickyUID: stickyUID, stat: st})
 		result, err := augment(ctx, body, realm)
+		if st.fidelity().ProbeCalls > 0 {
+			noteModel()
+		}
 		if r.Context().Err() != nil {
 			st.status, st.outcome = 499, reqlog.OutcomeInterrupted
 			return
@@ -2273,13 +2240,17 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		if !poolQuotaPair(to) || !modelBlockAllQuota(h.cfg.Pool.ModelBlockedForRealm(curModel, realm)) {
 			return false
 		}
-		log.Printf("model fallback: %s -> %s (all accounts model quota limited, realm=%s)", curModel, to, realm)
-		applyFallback(to)
-		st.modelEff = to
+		from := curModel
+		if !applyFallback(to) {
+			return false
+		}
+		log.Printf("model fallback: %s -> %s (all accounts model quota limited, realm=%s)", from, to, realm)
 		clear(tried)
 		resolveSticky()
 		return true
 	}
+	// 主动降级前的模型已被本地停派，不能在链尾换号时重新启用它。
+	initialModel := curModel
 	// 托管探测可能已经执行工具；最终请求失败也不能重放。
 	mayReplay := func() bool { return augment == nil && r.Context().Err() == nil }
 	for i := 0; i < h.cfg.MaxRotate; i++ {
@@ -2364,13 +2335,16 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			// PickExcludingForRealm 直接返回 nil —— 若只在上游返回 6004 后降级，这里会
 			// **先报 503、根本走不到降级**，恰好在最需要降级的场景（全池被限流）失效。
 			// 故在「选不到号」时也尝试换模型：锁定等值模型后重新进入下一轮选号。
-			if to := fallbackTo(); tryPoolQuotaFallback(to) {
+			var to string
+			if modelBlockAllQuota(h.cfg.Pool.ModelBlockedForRealm(curModel, realm)) || h.cfg.ModelLimits.LocalQuotaExhausted(realm, curModel) {
+				to = fallbackTo()
+			}
+			if tryPoolQuotaFallback(to) {
 				i--
 				continue
 			} else if to != "" && !poolQuotaPair(to) {
 				log.Printf("model fallback: %s -> %s (no account for model, 6004 blocked)", curModel, to)
 				if applyFallback(to) {
-					st.modelEff = to
 					resolveSticky()
 					// 新模型有自己的一张 tried 表；原模型上试过的账号不会带过去。
 					accountTries = 0
@@ -2383,10 +2357,10 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			// 不能在这里直接按链尾模型的本地配额报 429 —— A 在 M 上 6004 只说明
 			// A 的 M 额度满了，B 的 M 额度大概率还在，停在低配模型上会白浪费 B 的
 			// 主力模型额度。M 的 tried 表保留，链尾模型上试过的号不会污染 M。
-			if limitOrder == ratelimit.OrderModelFirst && curModel != bareModel {
-				if setOutboundModel(bareModel) {
-					log.Printf("model-first chain exhausted: %s -> %s, continue account rotation", curModel, bareModel)
-					st.modelEff = bareModel
+			if limitOrder == ratelimit.OrderModelFirst && curModel != initialModel {
+				from := curModel
+				if setOutboundModel(initialModel) {
+					log.Printf("model-first chain exhausted: %s -> %s, continue account rotation", from, initialModel)
 					// M 自己的 tried 表仍保留：M 上已 6004 的号不会重试；
 					// 链尾模型上试过的号也不会污染 M。
 					accountTries = 0
@@ -2564,6 +2538,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			st.status, st.outcome = status, reqlog.OutcomeHTTPError
 			return
 		}
+		noteModel()
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
 		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
 		// （400ms、800ms 退避）；其它 4xx 一次都不重试。
@@ -2728,14 +2703,13 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 					fail(acct.UID)
 					break
 				}
-				if limitOrder == ratelimit.OrderModelFirst {
+				if limitOrder == ratelimit.OrderModelFirst && !upstream.IsModelBusy(string(respBody)) {
 					// 先换模型：同账号沿链换 T1/T2。v4.1→v4 这一对要先等全池
 					// 6004 冷却（poolQuotaPair），否则别的号还有免费窗口时不能
 					// 把整个请求提前改到付费模型。
 					if to := fallbackTo(); to != "" {
 						if !poolQuotaPair(to) {
 							if applyFallback(to) {
-								st.modelEff = to
 								// 同账号重试：把该账号从 tried 移除（降级是「换模型」不是
 								// 「换号」），并让 sticky 保持（本请求内不重绑）。
 								delete(triedFor(curModel), acct.UID)
@@ -2755,9 +2729,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 					// 链走完 / 无链 / 特殊对未全冷却：回到原请求模型 M，换下一个账号继续试。
 					// 不把原模型写进 fallbackTried——它不是本次的降级目标。
 					fail(acct.UID)
-					if setOutboundModel(bareModel) {
-						st.modelEff = bareModel
-						log.Printf("model fallback: %s -> %s (chain exhausted, retry original model on next account, uid=%s)", from, bareModel, acct.UID)
+					if setOutboundModel(initialModel) {
+						log.Printf("model fallback: %s -> %s (chain exhausted, retry original model on next account, uid=%s)", from, initialModel, acct.UID)
 					}
 					i-- // 回原模型换号不消耗 MaxRotate
 					continue
@@ -2767,7 +2740,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				fail(acct.UID)
 				// v4.1→v4 特殊对：只有全池都进入 6004 冷却时才允许换模型；
 				// 否则继续换号，把其他号还没用完的免费窗口吃干净。
-				if to := fallbackTo(); to != "" && tryPoolQuotaFallback(to) {
+				if curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
 					i--
 					continue
 				}
@@ -3633,7 +3606,9 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	} else if modelBlockAllSoftRate(modelBlock) {
 		status = http.StatusTooManyRequests
 		code = "rate_limit_exceeded"
-		msg = "this model is rate limited on every account; wait for cooldown or choose another model"
+		if !upstreamMsgPassed {
+			msg = "this model is rate limited on every account; wait for cooldown or choose another model"
+		}
 		hint = fmt.Sprintf("model_rate_limit: %d account(s) cooling down this model", modelBlock.Count)
 		if !modelBlock.Until.IsZero() {
 			hint += "; earliest unblock at " + modelBlock.Until.Format(time.RFC3339)

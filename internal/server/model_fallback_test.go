@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -346,7 +347,7 @@ func TestModelFallbackRealmPrefixedKey(t *testing.T) {
 		{429, rateLimit6004Body}, // 原模型 6004
 		{200, okChatSSE},         // 降级目标成功
 	}}
-	// 前缀键只在对应域生效：用 global 账号 + global 键，避免「裸名两域通用」混淆结论。
+	// 客户端点名不可替换，裸名路由到 global 仍可使用该域配置的等价模型。
 	p := testPoolWith(&auth.Auth{UID: "g1", Domain: "www.workbuddy.ai", AccessToken: "at-g1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{
 		Pool:      p,
@@ -355,8 +356,12 @@ func TestModelFallbackRealmPrefixedKey(t *testing.T) {
 		ModelFallback: func() map[string]string {
 			return map[string]string{"global:deepseek-v4.1-flash": "deepseek-v4.1-flash-sg"}
 		},
+		Live: livecfg.New(livecfg.Snapshot{ModelRoutes: []livecfg.ModelRoute{{Match: "deepseek-v4.1-flash", Target: "global:deepseek-v4.1-flash", OverrideCatalog: true}}}),
 	})
-	rec := doFallbackChat(h, "global:deepseek-v4.1-flash")
+	if pinned := doFallbackChat(h, "global:deepseek-v4.1-flash"); pinned.Code != 429 || len(up.seen()) != 1 {
+		t.Fatalf("点名不应降级: status=%d sent=%v", pinned.Code, up.seen())
+	}
+	rec := doFallbackChat(h, "deepseek-v4.1-flash")
 
 	if rec.Code != 200 {
 		t.Fatalf("status = %d, want 200（前缀键降级后应成功），body=%s", rec.Code, rec.Body)

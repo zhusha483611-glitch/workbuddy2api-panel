@@ -653,6 +653,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 }
 .switch input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
 .switch input[type="checkbox"]:checked::after { transform: translateX(16px); background: var(--accent-ink); }
+#behaviorAllow:disabled { opacity: .6; }
+#behaviorAllow input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .savebar {
   display: flex; align-items: center; gap: 12px; padding: 13px 18px;
   border: 1px solid var(--line); border-radius: var(--radius);
@@ -2564,12 +2566,37 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <div class="hint">开启后用量页与模型窗口额度按上面的「模型映射」把客户端名并到真实模型，同一个上游模型不再因为调用名不同分成多行；只改报表口径，不动路由，保存即热生效。</div>
 
             <div class="hr"></div>
+            <label class="fld"><span class="lb">行为策略 · 重启生效</span>
+              <select name="behavior_mode" aria-describedby="behaviorStatus behaviorNote">
+                <option value="native">native — 原生（默认，不启用增强）</option>
+                <option value="enhanced">enhanced — 仅允许勾选的增强</option>
+              </select>
+            </label>
+            <div class="hint" id="behaviorStatus"></div>
+            <fieldset id="behaviorAllow" disabled>
+              <legend>逐项授权 · 续写与托管探测可能增加调用和费用；工具仍须客户端授权</legend>
+              <div class="grid2">
+                <label class="switch">提示词改写与指纹清洗<input type="checkbox" value="prompt"></label>
+                <label class="switch">历史裁剪与推理字段映射<input type="checkbox" value="history"></label>
+                <label class="switch">思考档位调整<input type="checkbox" value="thinking"></label>
+                <label class="switch">提高输出预算<input type="checkbox" value="budget"></label>
+                <label class="switch">预告句续写<input type="checkbox" value="narration"></label>
+                <label class="switch">工具后短答续写<input type="checkbox" value="toolonly"></label>
+                <label class="switch">截断续写<input type="checkbox" value="length"></label>
+                <label class="switch">浏览器完成标记处理<input type="checkbox" value="browser"></label>
+                <label class="switch">仅思考无正文时补答<input type="checkbox" value="starved"></label>
+                <label class="switch">工具标记解析<input type="checkbox" value="markup"></label>
+                <label class="switch">托管联网搜索<input type="checkbox" value="hosted_search"></label>
+                <label class="switch">托管出图<input type="checkbox" value="hosted_image"></label>
+              </div>
+            </fieldset>
+            <div class="restart-note" role="status" id="behaviorNote"></div>
             <div class="grid2">
               <label class="fld"><span class="lb">系统提示词模式</span>
                 <select name="prompt_mode">
                   <option value="custom">custom — 网关自有提示词（避免指纹误报）</option>
                   <option value="append">append — 客户端 system 后插网关提示词（并用）</option>
-                  <option value="passthrough">passthrough — 透传客户端原始 system</option>
+                  <option value="passthrough" selected>passthrough — 透传客户端原始 system（默认）</option>
                 </select>
                 <span class="hint">需重启</span></label>
               <label class="fld"><span class="lb">提示词文件路径</span>
@@ -2577,7 +2604,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <span class="hint">需重启</span></label>
               <label class="fld"><span class="lb">只保留最近 N 轮对话</span>
                 <input name="keep_recent_rounds" type="number" min="0" placeholder="0 = 不裁剪（默认）">
-                <span class="hint">出站前丢掉更早的 user / assistant / tool 消息，system 全留；一轮 = 一条 user 消息。省输入 token，代价是模型看不到更早的上下文。保存即热生效，0 关闭。</span></label>
+                <span class="hint">需授权 history。出站前丢掉更早的 user / assistant / tool 消息，system 全留；一轮 = 一条 user 消息。省输入 token，代价是模型看不到更早的上下文。保存即热生效，0 关闭。</span></label>
             </div>
             <div class="hr"></div>
             <div class="switch"><span class="lb">出站请求指纹脱敏</span>
@@ -2587,7 +2614,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <option value="identity">identity — 仅 system / developer（默认）</option>
                 <option value="all">all — 所有消息角色（会改写 user / assistant / tool 原文）</option>
               </select>
-              <span class="hint">指纹脱敏总开关打开时生效。identity 只改身份消息，用户数据原样透传；all 会改写 user / assistant / tool 历史里的同名文本，等于篡改用户原文（复述原文、代码里的标识符都会变），只在确实撞 11-128 时才用。</span></label>
+              <span class="hint">需授权 prompt 并开启指纹脱敏。identity 只改身份消息，用户数据原样透传；all 会改写 user / assistant / tool 历史里的同名文本，等于篡改用户原文（复述原文、代码里的标识符都会变），只在确实撞 11-128 时才用。</span></label>
             <div class="switch"><span class="lb">出站 Prompt 双向脱敏</span>
               <input type="checkbox" name="redact_enabled"></div>
             <div class="grid2">
@@ -2618,7 +2645,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <code>features.three_d_auto_token</code> 并重启。</div>
             <div class="switch"><span class="lb">托管 web_search（服务端联网）</span>
               <input type="checkbox" name="hosted_web_search_enabled"></div>
-            <div class="hint">默认开启。开着时 /v1/responses 的托管 <code>web_search</code> 与 /v1/messages 的 <code>web_search</code> 服务端工具由网关执行（探测 → 检索 → 注入）：每轮先多打一次非流式上游，模型不需要搜索时这轮白跑一遍、积分多扣一次，客户端首字也被它整段拖住。关掉后不探测不检索，直接按普通对话跑（模型靠自身知识回答）。保存即热生效。</div>
+            <div class="hint">此开关默认开启、保存即热生效，但仅在运行中已授权 hosted_search 且客户端允许时才可探测、检索。关闭不会撤销已保存的授权。</div>
             <div class="switch"><span class="lb">会话粘性路由</span>
               <input type="checkbox" name="session_sticky_enabled"></div>
             <div class="hint" style="margin-top:10px">Upstash Redis 镜像、凭证目录与状态文件路径需手工编辑配置文件（判为重启项）。</div>
@@ -2667,7 +2694,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
         <div class="box">
           <header><h3>思考档位</h3></header>
           <div class="pad">
-            <div class="switch"><span class="lb">启用思考档位策略</span>
+            <div class="switch"><span class="lb">启用思考档位策略（需授权 thinking，不控制模型默认思考）</span>
               <input type="checkbox" name="thinking_enabled"></div>
             <label class="fld"><span class="lb">默认网关档位</span>
               <select name="thinking_default_effort">

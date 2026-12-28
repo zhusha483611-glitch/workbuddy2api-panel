@@ -2860,6 +2860,7 @@ const CFG_MAP = {
   session_change_threshold_percent: ['session_sticky', 'change_threshold_percent'],
   timeout_seconds: ['upstream', 'timeout_seconds'], header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
+  behavior_mode: ['behavior', 'mode'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
   keep_recent_rounds: ['prompt', 'keep_recent_rounds'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
@@ -2908,6 +2909,27 @@ function put(obj, path, val) {
   o[path[path.length - 1]] = val;
 }
 
+function refreshBehavior() {
+  const f = $('cfgForm').elements;
+  const native = f.behavior_mode.value !== 'enhanced';
+  $('behaviorAllow').disabled = native;
+  const allow = Array.from($('behaviorAllow').elements).filter(el => el.checked).map(el => el.value);
+  const conflict = f.prompt_mode.value !== 'passthrough' && (native || !allow.includes('prompt'));
+  const notes = [];
+  if (conflict) notes.push('提示词冲突：custom / append 需要 enhanced 并授权 prompt；取消强制规则前请先确认。');
+  if (native) notes.push('原生模式保留勾选与旧开关，但所有增强都不生效。');
+  else if (!allow.length) notes.push('未授权任何增强。');
+  else {
+    const blocked = { narration: cfgLoaded.features.narration_enabled, toolonly: cfgLoaded.features.toolonly_enabled,
+      hosted_search: f.hosted_web_search_enabled.checked };
+    const off = allow.filter(k => blocked[k] === false);
+    if (off.length) notes.push('对应开关已关闭：' + off.join('、'));
+    if (allow.includes('thinking') && !f.thinking_enabled.checked) notes.push('思考档位策略已关闭，仍允许模型默认思考适配。');
+  }
+  $('behaviorNote').textContent = notes.join(' ');
+  return !conflict;
+}
+
 async function loadConfig() {
   try {
     const d = await api('config');
@@ -2927,13 +2949,23 @@ async function loadConfig() {
       else if (v && typeof v === 'object') el.value = Object.entries(v).map(([k, x]) => k + '=' + x).join('\n');
       else el.value = v == null ? '' : v;
     }
+    const saved = cfgLoaded.behavior, running = d.running_behavior;
+    for (const box of $('behaviorAllow').elements) box.checked = (saved.allow || []).includes(box.value);
+    const describe = (b, prompt) => b.mode + ' · 授权 ' + ((b.allow || []).join('、') || '无') + ' · 提示词 ' + prompt;
+    const next = describe(saved, cfgLoaded.prompt.mode), now = describe(running, d.running_prompt_mode);
+    $('behaviorStatus').textContent = '已保存（含环境覆盖）：' + next + (next === now ? '' : '（待重启）') +
+      '；运行中：' + now + '；当前有效授权：' + (d.effective_allow.join('、') || '无');
+    refreshBehavior();
     markDurationFields(); // 回填后重置校验态（清掉残留红框；现值来自后端必然合法）
     // 思考档位策略是「三选一单选组」（客户端优先 / 网关优先·只档位 / 网关优先·档位+开关），
     // 由两个既有配置键（client_priority + override_scope）推导，格式不变、手改配置仍生效。
     // 无 iterable NodeList 的 DOM 桩（故障注入/老测试）下静默跳过：只影响回显，不影响保存。
     const mode = thinkingModeOf(cfgLoaded.thinking);
     try {
-      for (const r of f.querySelectorAll('input[name="thinking_mode"]')) r.checked = r.value === mode;
+      for (const r of f.querySelectorAll('input[name="thinking_mode"]')) {
+        r.checked = r.value === mode;
+        r.disabled = managed.includes('thinking.client_priority') || managed.includes('thinking.override_scope');
+      }
     } catch (e) { /* DOM 桩没有 NodeList 迭代器 */ }
     $('cfgKey').disabled = !!d.api_key_env_managed;
     $('cfgKey').title = d.api_key_env_managed ? '访问密钥由启动环境变量设置，请在部署配置中修改。' : '';
@@ -3041,7 +3073,7 @@ function collectConfig() {
   const f = $('cfgForm'), out = {};
   for (const [name, path] of Object.entries(CFG_MAP)) {
     const el = f.elements[name];
-    if (!el) continue;
+    if (!el || el.disabled) continue;
     let v;
     if (el.type === 'checkbox') v = el.checked;
     else if (el.type === 'number') { v = el.value.trim() === '' ? undefined : Number(el.value); }
@@ -3079,11 +3111,19 @@ function collectConfig() {
     if (v !== undefined) put(out, path, v);
   }
   // 三选一单选组 → 两个既有键（与 CFG_MAP 互不覆盖：上面只回填了 thinking.enabled）。
-  // 老测试桩没有 querySelector（只铺 elements），缺省按客户端优先回填。
+  // 未改动时不覆盖文件里的备用作用域或环境托管值。
   const modeEl = typeof f.querySelector === 'function' ? f.querySelector('input[name="thinking_mode"]:checked') : null;
-  const mode = modeEl ? modeEl.value : 'client';
-  put(out, ['thinking', 'client_priority'], mode === 'client');
-  put(out, ['thinking', 'override_scope'], mode === 'all' ? 'all' : 'level');
+  if (modeEl && !modeEl.disabled && modeEl.value !== thinkingModeOf(cfgLoaded.thinking)) {
+    put(out, ['thinking', 'client_priority'], modeEl.value === 'client');
+    if (modeEl.value !== 'client') put(out, ['thinking', 'override_scope'], modeEl.value);
+  }
+  if (f.elements.behavior_mode) {
+    const boxes = Array.from($('behaviorAllow').elements);
+    const old = cfgLoaded.behavior.allow || [];
+    if (boxes.some(el => el.checked !== old.includes(el.value))) {
+      put(out, ['behavior', 'allow'], boxes.filter(el => el.checked).map(el => el.value));
+    }
+  }
   return out;
 }
 /* Go 时长字段即时校验：空 = 沿用现值（collectConfig 跳过发送）；非空必须是
@@ -3119,6 +3159,7 @@ $('cfgForm').addEventListener('input', ev => {
 // 改「默认网关档位」时立刻重算降级提示：让操作员在保存前就看到「这一档有几个模型
 // 支持、几个会降级」，而不是保存后去事件日志里猜实际生效的档位。
 $('cfgForm').addEventListener('change', ev => {
+  if (cfgLoaded) refreshBehavior();
   if (ev.target.name === 'thinking_default_effort') refreshEffortDowngradeNote();
 });
 $('btnEye').onclick = () => {
@@ -3156,6 +3197,12 @@ if ($('cfgRealmTabs')) {
 }
 $('cfgForm').onsubmit = async ev => {
   ev.preventDefault();
+  if (!cfgLoaded) return toast('请先读取配置', 'err');
+  if (!refreshBehavior()) {
+    const f = $('cfgForm').elements;
+    (f.behavior_mode.disabled ? f.prompt_mode : f.behavior_mode).focus();
+    return toast($('behaviorNote').textContent, 'err');
+  }
   // 时长字段脏值拦截：标红 + toast 点名，不发保存请求（后端同样会拒，这里前置）。
   markDurationFields();
   const firstBad = DURATION_FIELDS.find(durationBad);

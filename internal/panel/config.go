@@ -23,8 +23,16 @@ func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "load config: "+err.Error())
 		return
 	}
+	active, err := p.cfg.RunningBehavior.EffectiveAllow(p.cfg.Live.Load())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                         true,
+		"running_behavior":           p.cfg.RunningBehavior,
+		"running_prompt_mode":        p.cfg.RunningPromptMode,
+		"effective_allow":            active,
 		"path":                       p.cfg.ConfigPath,
 		"config":                     cfg,
 		"api_key_env_managed":        os.Getenv("WB2A_API_KEY") != "",

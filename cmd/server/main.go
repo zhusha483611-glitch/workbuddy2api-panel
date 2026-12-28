@@ -661,8 +661,10 @@ func main() {
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile: stateSibling(cfg.StateFile, "output_probes.json"),
 		// 错误汇总「确认」状态（服务端持久化，跨浏览器一致）。
-		ErrorAckFile: stateSibling(cfg.StateFile, "panel-error-acks.json"),
-		ConfigPath:   *cfgPath,
+		ErrorAckFile:      stateSibling(cfg.StateFile, "panel-error-acks.json"),
+		ConfigPath:        *cfgPath,
+		RunningBehavior:   cfg.Behavior,
+		RunningPromptMode: cfg.Prompt.Mode,
 		LoadConfig: func() (any, error) {
 			return Load(*cfgPath)
 		},
@@ -1162,8 +1164,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		baseline = running[0]
 	}
 	var cur, incoming map[string]any
-	if err := json.Unmarshal(oldRaw, &cur); err != nil {
-		cur = map[string]any{}
+	// 未展示的自定义数值也要精确往返，与 FillMissingConfigKeys 一致。
+	dec := json.NewDecoder(bytes.NewReader(oldRaw))
+	dec.UseNumber()
+	if err := dec.Decode(&cur); err != nil || cur == nil {
+		return nil, errors.New("current config must be a JSON object")
 	}
 	if err := json.Unmarshal(raw, &incoming); err != nil {
 		return nil, fmt.Errorf("parse submitted config: %w", err)

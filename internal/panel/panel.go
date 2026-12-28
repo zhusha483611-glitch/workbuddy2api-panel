@@ -66,6 +66,9 @@ type Config struct {
 
 	// Live 运行期可变配置（在线改配置立即生效）。
 	Live *livecfg.Holder
+	// 启动时的策略独立于磁盘上待重启的配置。
+	RunningBehavior   livecfg.Behavior
+	RunningPromptMode string
 
 	// ConfigPath config.json 路径与加载器（配置页读写用）。
 	// LoadConfig 返回解析后的配置对象（前端展示/校验用，具体类型由 main 注入的闭包决定）；

@@ -51,6 +51,23 @@ func (b Behavior) Compile() (Policy, error) {
 
 func (p Policy) Allows(grant Policy) bool { return grant != 0 && p&grant == grant }
 
+// EffectiveAllow returns the active grants in configuration order for the panel.
+func (b Behavior) EffectiveAllow(s Snapshot) ([]string, error) {
+	p, err := b.Compile()
+	if err != nil {
+		return nil, err
+	}
+	p = p.Effective(s)
+	active := []string{}
+	for _, name := range b.Allow {
+		if p.Allows(grants[name]) {
+			active = append(active, name)
+			p &^= grants[name]
+		}
+	}
+	return active, nil
+}
+
 func (p Policy) Effective(s Snapshot) Policy {
 	if s.NarrationOff {
 		p &^= Narration

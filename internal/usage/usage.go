@@ -345,6 +345,10 @@ func (r *Recorder) load() error {
 	}
 	for i := range f.Buckets {
 		b := f.Buckets[i]
+		// 旧桶中只有配对 token 为零时，才能确定全部积分均无法折算单价。
+		if f.Version < 5 && b.CRT == 0 {
+			b.Unpriced = b.CR
+		}
 		r.buckets[b.Scope+"|"+b.Realm+"|"+b.UID+"|"+b.Model+"|"+b.Rate] = &b
 	}
 	log.Printf("[usage] 已恢复 %d 个用量桶（%s）", len(r.buckets), r.path)

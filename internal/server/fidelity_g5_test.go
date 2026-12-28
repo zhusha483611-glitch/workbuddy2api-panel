@@ -230,6 +230,29 @@ func TestG5ErrorUsage(t *testing.T) {
 	}
 }
 
+func TestG5MissingErrorUsage(t *testing.T) {
+	const rate = `data: {"error":{"code":6004}}` + "\n\n"
+	for _, tc := range []struct {
+		status  int
+		body    string
+		missing int
+	}{
+		{429, `{"code":6004}`, 0},
+		{429, `{"code":6004,"content":"partial"}`, 1},
+		{429, `{"error":{"code":6004,"output_tokens":3}}`, 1},
+		{200, `data: {"error":{"code":6004,"output_tokens":3}}` + "\n\n", 1},
+		{200, `data: {"choices":[{"delta":{"refusal":"no"}}]}` + "\n\n" + rate, 1},
+	} {
+		up, sent := fakeContinueUpstream(t, func(int) (int, string) { return tc.status, tc.body })
+		h := newFallbackHandler(nil, up)
+		e := e6Record(t, h)
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", g5Chat, strings.NewReader(testContinueBody)))
+		if f := e.Fidelity; len(*sent) != 1 || e.OK || f.MissingUsage != tc.missing || f.BilledTokens != nil {
+			t.Errorf("%d %s: calls=%d fidelity=%+v", tc.status, tc.body, len(*sent), f)
+		}
+	}
+}
+
 func TestG5LargeFrame(t *testing.T) {
 	// 上游可能把整段正文、终态与账单放在同一帧。
 	text := strings.Repeat("x", 1<<20) + `\"usage\":{\"credit\":99}\\`

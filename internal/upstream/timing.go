@@ -283,7 +283,7 @@ func (b *attemptBody) observeLine(line []byte) {
 
 func (b *attemptBody) observeData(data []byte) {
 	checkError := b.timing.Status == http.StatusOK && (bytes.Contains(data, []byte(`"error"`)) || bytes.Contains(data, []byte(`"code"`)))
-	checkOutput := !b.timing.HasOutput && (bytes.Contains(data, []byte(`"choices"`)) || bytes.Contains(data, []byte(`"generated"`)))
+	checkOutput := !b.timing.HasOutput && (b.timing.Status >= 400 || checkError || bytes.Contains(data, []byte(`"choices"`)) || bytes.Contains(data, []byte(`"generated"`)))
 	if !checkError && !checkOutput && !bytes.Contains(data, []byte(`"usage"`)) && !bytes.Contains(data, []byte(`"finish_reason"`)) {
 		return
 	}
@@ -294,8 +294,13 @@ func (b *attemptBody) observeData(data []byte) {
 				if checkError && streamFrameError(obj, part) != nil {
 					b.timing.FrameError = true
 				}
-				if checkOutput && (frameHasClientOutput(obj) || HasGenerationEvidence(obj["error"]) || obj["generated"] == true) {
-					b.timing.HasOutput = true
+				if checkOutput && !b.timing.HasOutput {
+					// 错误信封可能在顶层或嵌套字段报告已生成；正常帧不能把 role 或 usage 当输出。
+					if b.timing.Status >= 400 || b.timing.FrameError {
+						b.timing.HasOutput = HasGenerationEvidence(obj)
+					} else {
+						b.timing.HasOutput = HasGenerationEvidence(obj["choices"]) || obj["generated"] == true
+					}
 				}
 			}
 		}

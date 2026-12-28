@@ -7445,11 +7445,11 @@ function renderEventTable() {
       } else if (e.status === 429) {
         resTag = '<span class="tag-badge tag-warn">429 限流</span>';
       } else {
-        resTag = '<span class="tag-badge tag-error">' + (e.status || '错误') + ' 错误</span>';
+        resTag = '<span class="tag-badge tag-error">' + esc(e.status || '错误') + ' 错误</span>';
       }
     }
 
-    const reqProto = (e.mode === 'stream' || (e.path && e.path.includes('responses'))) ? 'SSE' : 'POST';
+    const reqProto = e.mode === 'stream' ? 'SSE' : 'POST';
     const reqPath = (e.path || '/chat').replace(/^\/v1/, '');
 
     const durSec = ((e.duration_ms || 0) / 1000).toFixed(1) + 's';
@@ -7461,17 +7461,14 @@ function renderEventTable() {
       tpsStr = ((e.completion_tokens / genMs) * 1000).toFixed(1) + ' t/s';
     }
 
-    const totTok = formatEventNum(e.total_tokens || 0);
-    const pTok = formatEventNum(e.prompt_tokens || 0);
-    const cTok = formatEventNum(e.completion_tokens || 0);
+    const f = e.fidelity;
+    const totTok = formatEventNum(f ? f.billed_tokens : e.total_tokens) + (f?.missing_usage > 0 ? '（缺报）' : '');
+    const pTok = formatEventNum(e.prompt_tokens);
+    const cTok = formatEventNum(e.completion_tokens);
     const thinkTok = e.reasoning_tokens > 0 ? ('<span class="tok-think" title="思考 Token">🧠 ' + formatEventNum(e.reasoning_tokens) + '</span>') : '';
     let creditTag = '';
-    if (e && e.credit_known) {
-      const cv = Number(e.credit);
-      if (Number.isFinite(cv)) {
-        const cStr = typeof trimFixed === 'function' ? trimFixed(cv.toFixed(2)) : String(Number(cv.toFixed(2)));
-        creditTag = '<span class="tok-credit" title="实测积分">' + esc(cStr) + ' 积分</span>';
-      }
+    if (e.credit_known) {
+      creditTag = '<span class="tok-credit" title="已上报积分">' + esc(e.credit ?? 0) + ' 积分</span>';
     }
 
     const cHit = e.cache_hit_tokens || 0;
@@ -7483,17 +7480,18 @@ function renderEventTable() {
     const ip = e.client_ip || '-';
     const ua = e.user_agent || '-';
 
-    return '<tr data-ev="' + i + '"' + (e.context ? ' title="点击查看请求上下文"' : '') + '>' +
+    const detail = f ? '出站 ' + (f.upstream_calls ?? '—') + ' 次' : '详情';
+    return '<tr data-ev="' + i + '" title="查看请求详情与账单">' +
       '<td class="time-cell"><div class="t-time">' + esc(tStr) + '</div><div class="t-date">' + esc(dStr) + '</div></td>' +
       '<td><div class="acct-cell"><span class="acct-icon"></span><span title="' + esc(remarkLabel(acctRaw)) + '">' + esc(remarkLabel(acctRaw, acctClean)) + '</span></div></td>' +
       '<td class="model-cell"><div class="m-name">' + esc(mName) + realmTag + '</div></td>' +
       '<td>' + eventEffortPill(effort, effortReq, hasEffortReq) + '</td>' +
-      '<td>' + resTag + '</td>' +
+      '<td>' + resTag + ' <button type="button" class="xs ghost" aria-haspopup="dialog">' + esc(detail) + '</button></td>' +
       '<td><span class="req-tag">' + esc(reqProto) + '</span><div class="req-path-sub">' + esc(reqPath) + '</div></td>' +
       '<td><div class="metric-main">' + esc(durSec) + '</div><div class="metric-sub">' + esc(ttfbSec) + '</div></td>' +
       '<td><div class="metric-main">' + esc(tpsStr) + '</div></td>' +
       '<td class="token-cell"><div class="tok-total">' + esc(totTok) + creditTag + '</div><div class="token-breakdown"><div class="token-breakdown-row"><span class="tok-in">↑ ' + esc(pTok) + '</span></div><div class="token-breakdown-row"><span class="tok-out">↓ ' + esc(cTok) + '</span> ' + thinkTok + '</div></div></td>' +
-      '<td class="cache-cell"><div class="cache-rate">' + esc(cRate) + '</div><div class="cache-breakdown"><div><span class="cache-hit">命中 ' + esc(formatEventNum(cHit)) + '</span></div><div><span class="cache-miss">未命中 ' + esc(formatEventNum(cMiss)) + '</span></div></div></td>' +
+      '<td class="cache-cell"><div class="cache-rate">' + esc(cRate) + '</div><div class="cache-breakdown"><div><span class="cache-hit">命中 ' + esc(formatEventNum(cTot ? cHit : e.cache_hit_tokens)) + '</span></div><div><span class="cache-miss">未命中 ' + esc(formatEventNum(cTot ? cMiss : e.cache_miss_tokens)) + '</span></div></div></td>' +
       '<td><span class="executor-name">' + esc(exec) + '</span></td>' +
       '<td><code class="ip-mono">' + esc(ip) + '</code></td>' +
       '<td><div class="ua-cell" title="' + esc(ua) + '">' + esc(ua) + '</div></td>' +
@@ -7544,22 +7542,50 @@ function renderEventContext(ctx) {
   return '<div class="ev-ctx">' + parts.join('') + '</div>';
 }
 
-// 事件行点击打开上下文弹窗。挂 tbody 一次，重渲染后照样有效。
+function renderEventDetail(e) {
+  const f = e.fidelity;
+  const show = v => v == null || v === '' ? '—' : v;
+  const rows = [
+    ['请求 ID', e.request_id],
+    ['请求模型', e.model],
+    ['实际模型', f?.upstream_calls === 0 ? '未出站' : (e.model_eff || (f?.upstream_calls > 0 ? e.model : null))],
+    ['服务域', e.realm],
+    ['旧 attempts', e.attempts],
+  ];
+  if (f) {
+    rows.push(
+      ['模型出站', show(f.upstream_calls) + ' 次 HTTP 尝试（非计费次数） · 累计等响应头 ' + show(f.upstream_ms) + ' ms'],
+      ['调用分类', '传输重试 ' + show(f.transport_retries) + ' · 语义续写 ' + show(f.semantic_retries) + ' · 探测 ' + show(f.probe_calls) + ' · 托管工具执行（另计） ' + show(f.hosted_tool_calls)],
+      ['终态', '上游 ' + show(f.original_finish) + ' → 客户端 ' + show(f.returned_finish)],
+      ['变换原因', f.changes?.length ? f.changes.join('、') : '无'],
+      ['Token', '客户端可见 ' + show(f.visible_tokens) + ' · 账单已知合计 ' + show(f.billed_tokens) + ' · 缺报 ' + show(f.missing_usage) + ' 段']
+    );
+  } else {
+    rows.push(['结束原因', e.finish_reason], ['总 Token', e.total_tokens], ['调用明细', '此记录没有分段统计']);
+  }
+  // credit 使用 omitempty；只有 credit_known 才能将省略的数值还原为 0。
+  rows.push(['已知积分', e.credit_known ? (e.credit ?? 0) : null]);
+  return '<div class="ev-ctx">' + rows.map(([k,v]) => '<div class="ev-ctx-msg"><span class="ev-ctx-role">' + esc(k) + '</span><pre>' + esc(show(v)) + '</pre></div>').join('') + '</div>';
+}
+
+// 表格按钮和整行点击共用请求详情，计量不依赖上下文归档。
 if ($('eventTableBody')) $('eventTableBody').onclick = ev => {
   const tr = ev.target.closest('tr[data-ev]');
   if (!tr) return;
   const e = eventRows[Number(tr.dataset.ev)] || {};
   // 标题带上请求身份：弹窗遮住表格后，否则看不出打开的是哪一条。
   $('evCtxHint').textContent = [e.time ? fmtLocalDateTime(e.time) : '', e.path, e.model].filter(Boolean).join(' · ');
-  setHTML($('evCtxBody'), renderEventContext(e.context));
+  setHTML($('evCtxBody'), renderEventDetail(e) + renderEventContext(e.context));
+  $('evCtxBody').scrollTop = 0;
   $('evCtxVeil').classList.add('on');
+  $('btnEvCtxClose').focus();
 };
 if ($('btnEvCtxClose')) $('btnEvCtxClose').onclick = () => $('evCtxVeil').classList.remove('on');
 // 点遮罩关闭（与其它弹窗一致：只在点在 veil 自身时关，点内容不关）。
 if ($('evCtxVeil')) $('evCtxVeil').onclick = ev => { if (ev.target === $('evCtxVeil')) $('evCtxVeil').classList.remove('on'); };
 
 function formatEventNum(n) {
-  if (!n || n < 0) return '0';
+  if (n == null || n < 0) return '—';
   if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
   if (n >= 1000) return (n / 1000).toFixed(2) + 'K';
   return String(n);

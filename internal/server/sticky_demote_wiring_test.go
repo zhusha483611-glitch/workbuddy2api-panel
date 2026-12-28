@@ -10,7 +10,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
-// 账号级失败（上游 500 → 软冷却）后必须 Demote 而不是 Unbind。
+// 账号级失败（上游 429 → 软冷却）后必须 Demote 而不是 Unbind。
 //
 // session.Demote / Unbind 各自有单测，但「哪一处调用点用哪个」是 handler 的接线：
 // 四处降级路径只要有一处漏改回 Unbind，特性就静默失效 —— 内存里的暖号候选被删、
@@ -28,9 +28,11 @@ func TestChatStickyDemotesInsteadOfUnbindOnAccountFailure(t *testing.T) {
 		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
 	)
+	calls := 0
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
 		if authz == "Bearer at-bad" {
-			return 500, `{"code":500}`, false
+			return 429, `{"code":429}`, false
 		}
 		return 200, sseOK, true
 	})
@@ -45,8 +47,8 @@ func TestChatStickyDemotesInsteadOfUnbindOnAccountFailure(t *testing.T) {
 		strings.NewReader(`{"model":"glm-5.2","messages":[],"metadata":{"conversation_id":"conv-1"}}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	if rec.Code != 200 || calls != 2 {
+		t.Fatalf("code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
 	}
 	st.mu.Lock()
 	del := st.delCnt

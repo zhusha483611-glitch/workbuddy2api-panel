@@ -42,9 +42,10 @@ func completeArguments(calls []map[string]any) bool {
 // ToolValidation belongs to one upstream response. Nil names leave native calls
 // unrestricted; an empty non-nil set denies all (including hosted final turns).
 type ToolValidation struct {
-	names    map[string]bool
-	single   bool
-	Rejected bool
+	names       map[string]bool
+	single      bool
+	Rejected    bool
+	Interrupted bool // Aggregate saw an error or unterminated EOF, not an ordinary output limit.
 }
 
 func NewToolValidation(names map[string]bool, choice any, single, hosted bool) *ToolValidation {

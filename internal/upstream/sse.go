@@ -34,13 +34,14 @@ var ErrStreamCut = errors.New("upstream stream cut without terminal")
 // HeadVetoError 首帧否决：网关向客户端写出第一个字节**之前**，上游第一帧就是
 // error 帧（6004 限流 / 审核 / 会话失效），或干脆一个有效帧都没有。
 //
-// 为什么单独成一类：这一帧不是「已开流的失败」，整次尝试对客户端无痕——调用方
-// 可以照常换号重试，客户端最终拿到别的号的成功响应，而不是「HTTP 200 + error
-// 帧」（SSE 一旦发过字节就无法改状态码，此前只能这么兜底）。
+// 否决只保留返回 HTTP 错误的机会；能否重试还要确认拒收且无生成证据。
 //
 // Payload 是 error 帧原文（空串 = 零有效帧），供调用方按分类处置账号，并在轮转
 // 全败时把原文透传给客户端。
-type HeadVetoError struct{ Payload string }
+type HeadVetoError struct {
+	Payload   string
+	Generated bool // Preserve evidence stripped by streamErrorPayload.
+}
 
 func (e *HeadVetoError) Error() string {
 	if e.Payload == "" {
@@ -52,16 +53,16 @@ func (e *HeadVetoError) Error() string {
 // StreamFrameError 上游在 HTTP 200 的 SSE 流内投递的业务失败帧。
 //
 // 与 HeadVetoError 的分工：HeadVetoError 只覆盖流式路径「首个字节写出前」的否决；
-// 非流式路径要等 Aggregate 读完才知道结果，但此时响应头同样一个字节都没写，
-// 换号对客户端完全无痕。此类型就是非流式侧的「可换号失败」信号。
+// 非流式路径要等 Aggregate 读完才知道结果。
 //
 // Payload 统一是标准 error 帧原文：标准 {"error":{...}} 形态原样保留，顶层
 // {code,msg,displayMsg} 形态经 streamErrorPayload 改写（与 writeFrame 的透出
 // 形态一致），handler 可直接用 FrameKind 分类、把原文透传给客户端。
 type StreamFrameError struct {
-	Code    int
-	Message string
-	Payload string
+	Generated bool // Even an empty aggregate may have usage or a terminal choice.
+	Code      int
+	Message   string
+	Payload   string
 }
 
 func (e *StreamFrameError) Error() string {
@@ -132,7 +133,9 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 		// frameErr 本流第一个业务错误帧（标准 error 帧或顶层 code/msg 帧）。
 		// 只在聚合体没有任何可交付产出时生效：有正文/推理/工具调用的流里，
 		// 迟到错误帧不能把已经生成的内容判死。
-		frameErr *StreamFrameError
+		frameErr  *StreamFrameError
+		generated bool
+		sawError  bool // Mixed choices/error frames are not pure errors but still veto rescue.
 	)
 	// 完整 message 只补 delta 尚未给出的字段；正文不能遮掉拒绝或推理。
 	mergeMessageFields := func(msg map[string]any, delta bool) {
@@ -164,27 +167,32 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 			} else {
 				// 粘帧（issue #197）：一个 data 行里首尾相接两个以上 JSON 对象时整行解析失败，
 				// 原先两份内容都被静默丢掉；拆开后逐份并入聚合。
-				var chunks []map[string]any
-				var whole map[string]any
-				if json.Unmarshal([]byte(payload), &whole) == nil {
-					chunks = []map[string]any{whole}
-				} else {
-					for _, part := range SplitConcatenatedJSON(payload) {
-						var c map[string]any
-						if json.Unmarshal([]byte(part), &c) == nil {
-							chunks = append(chunks, c)
+				parts := []string{payload}
+				var chunk map[string]any
+				if json.Unmarshal([]byte(payload), &chunk) != nil {
+					parts = SplitConcatenatedJSON(payload)
+					chunk = nil
+				}
+				for _, part := range parts {
+					if len(parts) > 1 {
+						chunk = nil
+						if json.Unmarshal([]byte(part), &chunk) != nil {
+							chunk = nil
 						}
 					}
-				}
-				if len(chunks) == 0 && strings.Contains(payload, `"tool_calls"`) {
-					batch.invalid = true
-				}
-				for _, chunk := range chunks {
-					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
+					if chunk == nil {
+						// 无法辨认的 data 可能是半截生成，不是可重放的证据。
+						generated, sawError = true, true
+						if strings.Contains(part, `"tool_calls"`) {
+							batch.invalid = true
+						}
+						continue
+					}
 					validEvents++
+					generated = generated || HasGenerationEvidence(chunk)
+					sawError = sawError || chunk["error"] != nil
 					if frameErr == nil {
-						frameErr = streamFrameError(chunk)
-						// 托管探测尚未对外交付，错误不能被先前的片段掩盖。
+						frameErr = streamFrameError(chunk, part)
 						if hosted && frameErr != nil {
 							return nil, frameErr
 						}
@@ -215,8 +223,16 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 							}
 							batch.collect(c, sawFinish, len(ch), v != nil)
 							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
-								if hosted && sawFinish && fr != finishReason {
-									return nil, errors.New("conflicting hosted probe terminals")
+								if sawFinish && fr != finishReason {
+									if hosted {
+										return nil, errors.New("conflicting hosted probe terminals")
+									}
+									sawError = true
+									if fr != "content_filter" && finishReason != "content_filter" {
+										fr = TruncationFinishReason
+									} else {
+										fr = "content_filter"
+									}
 								}
 								finishReason = fr
 								sawFinish = true
@@ -249,6 +265,7 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 	// 判据只认「正文/推理/工具调用全空」：只要上游真的产出过任何一项，就把内容
 	// 交给客户端（迟到错误帧最多记日志），绝不因为一个错误帧丢掉已生成的内容。
 	if frameErr != nil && empty {
+		frameErr.Generated = generated
 		return nil, frameErr
 	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
@@ -257,6 +274,9 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 	// 处理 tool_calls 时早已在用，这里只是让它同时出现在客户端可见的 finish_reason 上。
 	// 正文可由 DONE 独立收尾；工具批次必须有显式终态，迟到的错误不能算正常结束。
 	interrupted := frameErr != nil || (!sawFinish && (!sawDone || batch.seen()))
+	if v != nil {
+		v.Interrupted = interrupted || sawError
+	}
 	if interrupted {
 		finishReason = TruncationFinishReason
 	}
@@ -310,7 +330,7 @@ func (v *ToolValidation) aggregate(r io.Reader, repair *MarkupRepair, hosted boo
 		// （不臆造：单边有值无法合成可信的 total）。
 		resp["usage"] = normalizeUsageCacheAliases(ensureUsageTotal(usage))
 	}
-	if sawFinish && refusal.Len() == 0 && !batch.seen() && repair.Enabled() {
+	if sawFinish && !sawError && refusal.Len() == 0 && !batch.seen() && repair.Enabled() {
 		repair.repairResponse(resp)
 	}
 	return resp, nil
@@ -443,18 +463,45 @@ func StreamErrorFrame(obj map[string]any) (int, string, bool) {
 	return int(code), msg, true
 }
 
+// HasGenerationEvidence checks error envelopes before normalization drops fields.
+func HasGenerationEvidence(value any) bool {
+	switch obj := value.(type) {
+	case map[string]any:
+		for k, v := range obj {
+			if k == "choices" {
+				if choices, ok := v.([]any); !ok || len(choices) > 0 {
+					return true
+				}
+			}
+			if v == nil || v == "" || v == false {
+				continue
+			}
+			switch k {
+			case "usage", "finish_reason", "stop_reason", "content", "reasoning", "reasoning_content", "tool_calls", "function_call", "refusal", "generated", "output", "output_tokens", "completion_tokens":
+				return true
+			}
+			if HasGenerationEvidence(v) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range obj {
+			if HasGenerationEvidence(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // streamFrameError 把一帧错误载荷归一成 *StreamFrameError：
 //   - 标准 {"error":{...}}：原文保留（error 对象里的 code 可能是数字或字符串，
 //     字符串码只用于日志，分类仍以 Payload 为准）；
 //   - 顶层 {code,msg,displayMsg}（StreamErrorFrame 判据）：改写成标准 error 帧，
 //     与流式 writeFrame 的透出形态一致，requestId 不丢；
 //   - 带 choices 的帧不是纯错误帧（上游可能在正文帧里夹 error 字段），返回 nil。
-func streamFrameError(chunk map[string]any) *StreamFrameError {
+func streamFrameError(chunk map[string]any, raw string) *StreamFrameError {
 	if _, hasChoices := chunk["choices"]; hasChoices {
-		return nil
-	}
-	raw, err := json.Marshal(chunk)
-	if err != nil {
 		return nil
 	}
 	if e, ok := chunk["error"].(map[string]any); ok {
@@ -468,11 +515,11 @@ func streamFrameError(chunk map[string]any) *StreamFrameError {
 				code = n
 			}
 		}
-		return &StreamFrameError{Code: code, Message: msg, Payload: string(raw)}
+		return &StreamFrameError{Code: code, Message: msg, Payload: raw}
 	}
 	if code, msg, ok := StreamErrorFrame(chunk); ok {
 		return &StreamFrameError{Code: code, Message: msg,
-			Payload: streamErrorPayload(code, msg, string(raw))}
+			Payload: streamErrorPayload(msg, raw)}
 	}
 	return nil
 }
@@ -509,13 +556,16 @@ func frameHasClientOutput(obj map[string]any) bool {
 // streamErrorPayload 把内嵌失败帧改写成标准 error 帧：客户端据此看到真实失败，
 // 而不是一个空 chunk。code/message 原样带上，requestId 有则带上（排障靠它对上游工单），
 // 其余字段不编造。
-func streamErrorPayload(code int, msg, payload string) string {
-	e := map[string]any{"message": msg, "code": code}
-	var obj map[string]any
-	if json.Unmarshal([]byte(payload), &obj) == nil {
-		if rid, ok := obj["requestId"].(string); ok && rid != "" {
-			e["requestId"] = rid
-		}
+func streamErrorPayload(msg, payload string) string {
+	// 保留原始 code，不能把小数或舍入后的近似值变成可重试的整数。
+	var obj map[string]json.RawMessage
+	if json.Unmarshal([]byte(payload), &obj) != nil {
+		return payload
+	}
+	e := map[string]any{"message": msg, "code": obj["code"]}
+	var rid string
+	if json.Unmarshal(obj["requestId"], &rid) == nil && rid != "" {
+		e["requestId"] = rid
 	}
 	raw, err := json.Marshal(map[string]any{"error": e})
 	if err != nil {
@@ -1106,7 +1156,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if code, msg, ok := StreamErrorFrame(obj); ok {
 			log.Printf("WARN: [upstream] 流内失败帧（HTTP 200 内嵌）code=%d msg=%q → 如实透出为 error 帧", code, msg)
 			errorSent = true
-			if werr := writeRaw(streamErrorPayload(code, msg, payload)); werr != nil {
+			if werr := writeRaw(streamErrorPayload(msg, payload)); werr != nil {
 				return 0, werr
 			}
 			return 1, nil
@@ -1128,6 +1178,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// （SSE 一旦发过字节就改不了状态码）。攒到第一个有正文/推理/工具调用的帧再按
 	// 原顺序补发；窗口内真撞到 error 帧就整段丢弃、零字节否决换号。
 	var pending []string
+	var generated bool // 暂存帧尚未交付，不代表上游尚未生成。
 	// flushPending 按原顺序补发攒下的帧并把它们计入有效帧。只由本协程调用
 	// （首帧心跳的注释也写在本协程，见 headkeepalive.go 的不变量）。
 	flushPending := func() error {
@@ -1197,6 +1248,7 @@ readLoop:
 				if json.Unmarshal([]byte(first), &probe) != nil {
 					probe = nil
 					if parts := SplitConcatenatedJSON(payload); len(parts) > 1 {
+						generated = true // 粘帧不是单独的拒收凭据。
 						first = parts[0]
 						if json.Unmarshal([]byte(first), &probe) != nil {
 							probe = nil
@@ -1204,16 +1256,17 @@ readLoop:
 					}
 				}
 				if probe != nil {
+					generated = generated || HasGenerationEvidence(probe)
 					if _, hasErr := probe["error"]; hasErr {
-						return &HeadVetoError{Payload: first}
+						return &HeadVetoError{Payload: first, Generated: generated}
 					}
 					// 流内失败帧（HTTP 200 内嵌顶层 {code,msg}，无 choices；判据同
 					// writeFrame 的 StreamErrorFrame）：首帧即失败同样否决换号——否则
 					// 响应头一旦提交，可重试的失败（11140 审核拦截、6021 队列满）就只能
 					// 以「200 + error 帧」透给客户端。payload 改写成标准 error 帧后再带出，
 					// FrameKind 与末端错误映射的口径和 writeFrame 的透出形态一致。
-					if code, msg, ok := StreamErrorFrame(probe); ok {
-						return &HeadVetoError{Payload: streamErrorPayload(code, msg, first)}
+					if _, msg, ok := StreamErrorFrame(probe); ok {
+						return &HeadVetoError{Payload: streamErrorPayload(msg, first), Generated: generated}
 					}
 					// 无可见产出（role-only / usage-only / finish-only）：先攒着不写。
 					// 写出去就交了响应头，紧随其后的额度错误帧只能以 200 透传——

@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
@@ -15,8 +16,19 @@ var (
 	advisoryResendBase = 400 * time.Millisecond
 )
 
-// isAdvisoryResponse 只有 400 + advisory body 才算「建议重发」——
-// 500/429/其它 4xx 一律不重试（上游同口径）。
+// 渠道拒收与内容审核共用业务码，不能仅凭「重新发送」字样重放。
 func isAdvisoryResponse(status int, body []byte) bool {
-	return status == http.StatusBadRequest && upstream.IsAdvisoryBlock(string(body))
+	if status != http.StatusBadRequest || !upstream.IsAdvisoryBlock(string(body)) {
+		return false
+	}
+	var block map[string]any
+	if decodeRequestObject(body, &block) != nil || block["error"] != nil || upstream.HasGenerationEvidence(block) {
+		return false
+	}
+	switch asString(block["code"]) {
+	case "11-128", "11128":
+		msg := strings.ToLower(strings.TrimSpace(asString(block["msg"])))
+		return msg == "request illegal" || msg == "illegal api invocation from an unapproved channel"
+	}
+	return false
 }

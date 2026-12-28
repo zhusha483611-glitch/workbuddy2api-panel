@@ -273,6 +273,8 @@ func (h *Handler) imageGenerate(ctx context.Context, realm, bare, prompt string)
 	defer h.cfg.Pool.Release(a.UID)
 	st.uid, st.nick, st.attempts = a.UID, a.Nickname, 1
 	// 传输失败或 5xx 也可能已经扣费，不能换号再生成。
+	route, _ := ctx.Value(hostedMetaKey{}).(hostedMeta)
+	ctx = upstream.WithHostedToolObserver(ctx, route.stat.noteHostedTool)
 	data, err := h.cfg.Upstream.ImageGenerationsContext(ctx, a, json.RawMessage(out))
 	if err == nil {
 		recordImageUsage(h, st, realm, a.UID, bare, modelRate, data, req, st.start)

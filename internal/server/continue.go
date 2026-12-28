@@ -108,6 +108,7 @@ type continueReader struct {
 	body     []byte // 已发往上游的原始请求体（续写时在其 messages 后追加）
 	clientIP string
 	meta     upstream.ChatMeta
+	stat     *chatStat
 	grants   livecfg.Policy
 	tools    rescueTools
 
@@ -327,19 +328,16 @@ func (r *continueReader) Read(p []byte) (int, error) {
 
 // Close 关闭当前段 body（续写切换时已关旧段；abandon 场景由 handler defer 兜底）。
 //
-// 有在途的换段请求时取消它，迟到的响应体由一个短命协程收走关掉：客户端空闲超时断开、
-// StreamHint 写保活失败返回时，正是带着在途请求走到这里。
+// 在途换段先取消再收回响应体，避免归档和指标快照早于最后一次出站回调。
 func (r *continueReader) Close() error {
 	if r.stopOpen != nil {
 		r.stopOpen()
 	}
 	if ps := r.pending; ps != nil {
 		r.pending = nil
-		go func() {
-			if res := <-ps.ch; res.rc != nil {
-				res.rc.Close()
-			}
-		}()
+		if res := <-ps.ch; res.rc != nil {
+			res.rc.Close()
+		}
 	}
 	if r.cur != nil {
 		return r.cur.Close()
@@ -683,14 +681,15 @@ type segOpenResult struct {
 // 中断」。Trae 那种单段直通没有这个窗口，同一客户端在两边表现不同，这也是原因之一。
 //
 // 返回 false 表示已有在途请求。
-func (r *continueReader) openSegmentAsync(body []byte, onOK func(io.ReadCloser), onFail func(int, error)) bool {
+func (r *continueReader) openSegmentAsync(reason string, body []byte, onOK func(io.ReadCloser), onFail func(int, error)) bool {
 	if r.pending != nil {
 		return false
 	}
 	ps := &pendingSeg{ch: make(chan segOpenResult, 1), sawDone: r.segSawDone, onOK: onOK, onFail: onFail}
 	r.pending = ps
+	meta := r.stat.segmentMeta(r.meta, "continuation", reason)
 	go func() {
-		rc, status, _, err := r.up.ChatStreamContext(r.openCtx, r.acct, body, r.clientIP, r.meta, nil)
+		rc, status, _, err := r.up.ChatStreamContext(r.openCtx, r.acct, body, r.clientIP, meta, nil)
 		ps.ch <- segOpenResult{rc: rc, status: status, err: err}
 	}()
 	return true
@@ -769,7 +768,7 @@ func (r *continueReader) endSegment(sawDone bool) {
 		body, err := r.continuationBody()
 		if err == nil {
 			// 异步换段：等待期内客户端只会收到 keepalive，不会出现整段静默。
-			if r.openSegmentAsync(body, func(rc io.ReadCloser) {
+			if r.openSegmentAsync("length", body, func(rc io.ReadCloser) {
 				r.seg++
 				r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
 				starvedNote := ""

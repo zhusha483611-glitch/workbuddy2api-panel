@@ -69,6 +69,7 @@ type hostedMetaKey struct{}
 type hostedMeta struct {
 	chat      upstream.ChatMeta
 	stickyUID string
+	stat      *chatStat
 }
 
 func (h *Handler) hostedByteLimit() int64 {
@@ -221,7 +222,7 @@ func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []an
 	if err != nil {
 		return nil, nil, bare, err
 	}
-	result, err = h.probeOnce(ctx, realm, bare, pb)
+	result, err = h.probeOnce(ctx, realm, bare, toolName, pb)
 	if err != nil {
 		return nil, nil, bare, err
 	}
@@ -381,7 +382,7 @@ func (h *Handler) acquireHosted(realm, model, stickyUID string, cost float64) *a
 	return a
 }
 
-func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byte) (*probeResponse, error) {
+func (h *Handler) probeOnce(ctx context.Context, realm, model, toolName string, body []byte) (*probeResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -398,6 +399,11 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 		meta.MaxPreparedBytes = h.hostedByteLimit()
 	}
 	meta.AgentType, meta.Model = upstream.AgentTypeAuxiliary, model
+	reason := "hosted_search"
+	if toolName == imageToolName {
+		reason = "hosted_image"
+	}
+	meta = route.stat.segmentMeta(meta, "probe", reason)
 	rc, status, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", meta, nil)
 	if err != nil {
 		var ue *upstream.Error
@@ -455,6 +461,8 @@ func (h *Handler) searchText(ctx context.Context, realm, model, query string) (s
 		return failure, nil
 	}
 	defer h.cfg.Pool.Release(a.UID)
+	route, _ := ctx.Value(hostedMetaKey{}).(hostedMeta)
+	ctx = upstream.WithHostedToolObserver(ctx, route.stat.noteHostedTool)
 	raw, err := h.cfg.Upstream.Search(ctx, a, query, upstream.WebSearchDefaultMaxResults)
 	if err != nil {
 		var ue *upstream.Error

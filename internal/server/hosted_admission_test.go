@@ -237,7 +237,10 @@ func TestHostedProbeLease(t *testing.T) {
 	})
 	run := func() <-chan error {
 		done := make(chan error, 1)
-		go func() { _, err := h.probeOnce(searchContext(), "cn", "glm-5.2", []byte(searchChat)); done <- err }()
+		go func() {
+			_, err := h.probeOnce(searchContext(), "cn", "glm-5.2", webSearchToolName, []byte(searchChat))
+			done <- err
+		}()
 		return done
 	}
 	first := run()
@@ -278,7 +281,7 @@ func TestHostedProbeLease(t *testing.T) {
 	}{{200, sseOK}}}
 	h = newSwitchHandler(tr, up.client(), 1)
 	h.cfg.Pool.SetAccountPriority(map[string]int{"u1": 1})
-	if _, err := h.probeOnce(searchContext(), "cn", "m1", []byte(strings.Replace(searchChat, "glm-5.2", "m1", 1))); err != nil || len(up.calls) != 1 || up.calls[0].auth != "Bearer at-u2" {
+	if _, err := h.probeOnce(searchContext(), "cn", "m1", webSearchToolName, []byte(strings.Replace(searchChat, "glm-5.2", "m1", 1))); err != nil || len(up.calls) != 1 || up.calls[0].auth != "Bearer at-u2" {
 		t.Fatal("quota exclusion", up.calls, err)
 	}
 }

@@ -118,6 +118,28 @@ type chatStat struct {
 	obsMu        sync.Mutex
 	obs          reqlog.Fidelity
 	upstreamTime time.Duration
+	probeFinish  string
+}
+
+// 每次出站独立绑定来源，不能改写仍在读流或排空尾部的上一段回调。
+func (s *chatStat) segmentMeta(meta upstream.ChatMeta, kind, change string) upstream.ChatMeta {
+	if s == nil || meta.Behavior == nil {
+		return meta
+	}
+	b := *meta.Behavior
+	b.Observe = func(v upstream.ChatTiming) {
+		source := kind
+		// 明确拒收不算缺失用量；迟到错误不能抹掉已报告的用量。
+		if (v.Status < 200 || v.Status >= 300 || v.FrameError) && v.TotalTokens == nil && v.Finish == "" {
+			source += "_failed"
+		}
+		s.observeCall(source, v.Do, v.Finish, v.TotalTokens)
+		if change != "" {
+			s.noteChange(change)
+		}
+	}
+	meta.Behavior = &b
+	return meta
 }
 
 // observeCall records one dispatched HTTP attempt, never a local preparation failure.
@@ -129,11 +151,17 @@ func (s *chatStat) observeCall(kind string, elapsed time.Duration, finish string
 	defer s.obsMu.Unlock()
 	f := &s.obs
 	switch kind {
+	case "main", "main_failed":
+		// 本地准备失败没有回调；托管探测也不占主请求的首次调用。
+		if f.UpstreamCalls > f.ProbeCalls+f.SemanticRetries {
+			f.TransportRetries++
+		}
 	case "first", "failed":
 	case "retry", "retry_failed":
 		f.TransportRetries++
 	case "probe", "probe_failed":
 		f.ProbeCalls++
+		s.probeFinish = observedFinish(finish)
 	case "continuation", "continuation_failed":
 		f.SemanticRetries++
 	default:
@@ -145,7 +173,7 @@ func (s *chatStat) observeCall(kind string, elapsed time.Duration, finish string
 		return
 	}
 	// A probe or a later continuation is not the original answer.
-	if (kind == "first" || kind == "retry") && f.OriginalFinish == "" {
+	if (kind == "main" || kind == "first" || kind == "retry") && f.OriginalFinish == "" {
 		f.OriginalFinish = observedFinish(finish)
 	}
 	if total == nil || *total < 0 {
@@ -164,6 +192,13 @@ func observedFinish(v string) string {
 		return v
 	}
 	return "other"
+}
+
+// 只有直接交付的探测才是原答；不能把协议聚合补出的 stop 当上游终态。
+func (s *chatStat) useProbeAnswer() {
+	s.obsMu.Lock()
+	s.obs.OriginalFinish = s.probeFinish
+	s.obsMu.Unlock()
 }
 
 func (s *chatStat) noteHostedTool() {

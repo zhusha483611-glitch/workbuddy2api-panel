@@ -1,8 +1,10 @@
 package upstream
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
@@ -52,11 +54,42 @@ func applyConnectionHeader(req *http.Request) {
 	}
 }
 
+type hostedToolKey struct{}
+
+// WithHostedToolObserver 只用于单次托管执行。准备失败、代理未选中、出站前取消均不计数。
+func WithHostedToolObserver(ctx context.Context, note func()) context.Context {
+	return context.WithValue(ctx, hostedToolKey{}, sync.OnceFunc(note))
+}
+
+type hostedToolTransport struct {
+	http.RoundTripper
+	note func()
+}
+
+func (t hostedToolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, err
+	}
+	t.note()
+	return t.RoundTripper.RoundTrip(req)
+}
+
 // do is the single account-aware HTTP exit, including nonstandard header families.
 //
 // 头名拼写在这里统一纠正（headcase.go），Connection 在这里补发（官方必发，
 // Go 默认不发）。所有 13 个出站点都收敛到本函数，挂一次即覆盖全部出站。
 func (c *Client) do(req *http.Request, a *auth.Auth, chat bool) (*http.Response, error) {
+	if note, _ := req.Context().Value(hostedToolKey{}).(func()); note != nil {
+		return c.doWithTransport(req, a, chat, func(base http.RoundTripper) http.RoundTripper {
+			if base == nil {
+				base = http.DefaultTransport
+			}
+			return hostedToolTransport{base, note}
+		})
+	}
 	return c.doWithTransport(req, a, chat, nil)
 }
 

@@ -118,8 +118,9 @@ func TestAccountRequestsAndLongStreamUseBoundProxy(t *testing.T) {
 	if _, err := c.ImageGenerations(a, map[string]any{"model": "image", "prompt": "hi"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Search(context.Background(), a, "hi", 1); err != nil {
-		t.Fatal(err)
+	var toolCalls int
+	if _, err := c.Search(WithHostedToolObserver(context.Background(), func() { toolCalls++ }), a, "hi", 1); err != nil || toolCalls != 1 {
+		t.Fatalf("search err=%v observed=%d", err, toolCalls)
 	}
 	if err := c.ReportChatActivity(a, "conversation", "request"); err != nil {
 		t.Fatal(err)

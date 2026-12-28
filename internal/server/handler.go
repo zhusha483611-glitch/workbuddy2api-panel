@@ -2244,7 +2244,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	}
 	if augment != nil {
 		chatMeta.MaxPreparedBytes = h.hostedByteLimit()
-		ctx := context.WithValue(r.Context(), hostedMetaKey{}, hostedMeta{chat: chatMeta, stickyUID: stickyUID})
+		ctx := context.WithValue(r.Context(), hostedMetaKey{}, hostedMeta{chat: chatMeta, stickyUID: stickyUID, stat: st})
 		result, err := augment(ctx, body, realm)
 		if r.Context().Err() != nil {
 			st.status, st.outcome = 499, reqlog.OutcomeInterrupted
@@ -2257,6 +2257,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			return
 		}
 		if answer := result.answer; answer != nil {
+			st.useProbeAnswer()
 			st.uid, st.nick, st.realm = answer.uid, answer.nick, realm
 			noteSuccess(answer.uid)
 			deliver(answer.resp, nil, answer.started, false)
@@ -2265,6 +2266,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		body = result.body
 	}
 
+	chatMeta = st.segmentMeta(chatMeta, "main", "")
 	accountTries := 0
 	accountBudgetSpent := false
 	tryPoolQuotaFallback := func(to string) bool {
@@ -3009,6 +3011,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			// 本轮生效档位对应的输出预算下限：续写/救援段从原始 body 重建，靠它把
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc, budgetFloor)
+			cont.stat = st
 			defer cont.Close()
 			stats := newChatStatsReaderSince(cont, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
@@ -3291,6 +3294,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		if peek.Stream {
 			st.status = http.StatusOK
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc, budgetFloor)
+			cont.stat = st
 			cont.pseudo = true
 			stats := newChatStatsReaderSince(cont, st.start)
 			stopKeepalive := upstream.PseudoKeepalive(w, h.cfg.HeadKeepalive)
@@ -3405,7 +3409,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		}
 		if behavior.Policy.Allows(livecfg.Starved) && canEnhance() && aggregateStarved(resp) && bodyHasOutputLimit(body) {
 			if rb, ok := starvedRetryBodyWithFloor(body, budgetFloor); ok {
-				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
+				meta := st.segmentMeta(chatMeta, "continuation", "starved")
+				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, meta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 					if resp2, e3 := aggregate(rc2); e3 == nil {
 						rc2.Close()
 						// 客户端只收到救援这次的内容，看到的 usage 也只是这次的；记账两次相加。
@@ -3437,7 +3442,8 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			declared, toolTurn := bodyToolShape(body)
 			if declared || toolTurn {
 				if rb, ok := browserCompleteRetryBody(body, resp, budgetFloor); ok {
-					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
+					meta := st.segmentMeta(chatMeta, "continuation", "browser")
+					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, meta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 						if resp2, e3 := aggregate(rc2); e3 == nil {
 							rc2.Close()
 							u1, _ := resp["usage"].(map[string]any)

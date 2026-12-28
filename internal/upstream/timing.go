@@ -101,14 +101,15 @@ func (tr *chatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // Observe below the idle monitor so its bounded tail drain also sees usage.
 type attemptBody struct {
 	io.ReadCloser
-	mu        sync.Mutex
-	timing    ChatTiming
-	observe   func(ChatTiming)
-	line      []byte
-	skip      bool
-	done      bool // [DONE] ends accounting, not the HTTP tail drain needed for connection reuse.
-	closeOnce sync.Once
-	closeErr  error
+	mu                 sync.Mutex
+	timing             ChatTiming
+	observe            func(ChatTiming)
+	prompt, completion *int64 // 与 continueReader 一致：段内 prompt 取最新，输出按帧累加。
+	line               []byte
+	skip               bool
+	done               bool // [DONE] ends accounting, not the HTTP tail drain needed for connection reuse.
+	closeOnce          sync.Once
+	closeErr           error
 }
 
 func (b *attemptBody) Read(p []byte) (int, error) {
@@ -219,16 +220,28 @@ func (b *attemptBody) endLine() {
 		if len(frame.Usage) == 0 || json.Unmarshal(frame.Usage, &u) != nil {
 			continue
 		}
-		if total := attemptNumber[int64](u.Total); total != nil && *total >= 0 {
-			b.timing.TotalTokens = total
-		} else if total == nil {
-			prompt, completion := attemptNumber[int64](u.Prompt), attemptNumber[int64](u.Completion)
-			if prompt != nil && completion != nil && *prompt >= 0 && *completion >= 0 && *prompt <= math.MaxInt64-*completion {
-				sum := *prompt + *completion
-				b.timing.TotalTokens = &sum
+		prompt, completion := attemptNumber[int64](u.Prompt), attemptNumber[int64](u.Completion)
+		if prompt != nil && *prompt >= 0 {
+			b.prompt = prompt
+		}
+		multi := completion != nil && *completion >= 0 && b.completion != nil
+		if completion != nil && *completion >= 0 {
+			if multi && *b.completion <= math.MaxInt64-*completion {
+				*completion += *b.completion
 			}
+			b.completion = completion
+		}
+		total := attemptNumber[int64](u.Total)
+		if total != nil && *total >= 0 {
+			b.timing.TotalTokens = total
+		}
+		if (total == nil || multi) && (prompt != nil || completion != nil) && b.prompt != nil && b.completion != nil && *b.prompt <= math.MaxInt64-*b.completion {
+			b.timing.TotalTokens = new(*b.prompt + *b.completion)
 		}
 		if credit := attemptNumber[float64](u.Credit); credit != nil {
+			if b.timing.Credit != nil {
+				*credit += *b.timing.Credit
+			}
 			b.timing.Credit = credit
 		}
 	}

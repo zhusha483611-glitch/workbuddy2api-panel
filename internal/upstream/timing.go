@@ -194,7 +194,7 @@ func (b *attemptBody) endLine() {
 	for _, part := range SplitConcatenatedJSON(string(data)) {
 		if checkError {
 			var obj map[string]any
-			if json.Unmarshal([]byte(part), &obj) == nil && streamFrameError(obj) != nil {
+			if json.Unmarshal([]byte(part), &obj) == nil && streamFrameError(obj, part) != nil {
 				b.timing.FrameError = true
 			}
 		}

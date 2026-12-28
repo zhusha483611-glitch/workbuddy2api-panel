@@ -421,6 +421,10 @@ func (r *continueReader) frame(payload string) {
 		// 各自成帧。原样透传的话，粘在里面的 error / finish_reason / usage 都记不到。
 		if parts := upstream.SplitConcatenatedJSON(payload); len(parts) > 1 {
 			for _, p := range parts {
+				// 首帧否决会在首个错误处停读，不能忽略同一行后续的生成证据。
+				if r.errSeen {
+					r.veto = true
+				}
 				r.frame(p)
 			}
 			return

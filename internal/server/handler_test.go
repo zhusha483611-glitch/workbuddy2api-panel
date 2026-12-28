@@ -844,10 +844,8 @@ func TestChatNonStreamFrameErrorRotatesToHealthyAccount(t *testing.T) {
 	assertModelCooling(t, p, "bad", "glm-5.2", time.Minute)
 }
 
-// TestChatStreamRoleFrameThenErrorRotates 流式请求：上游先发 role-only 帧、再发
-// 6004 错误帧。role 帧没有内容，网关暂存不写，仍可在零字节状态换号——客户端
-// 拿到健康号的正常流，坏号进模型级软冷却。
-func TestChatStreamRoleFrameThenErrorRotates(t *testing.T) {
+// role-only 已证明上游开始生成。即使还没写出，也只冷却账号，不重放。
+func TestChatStreamRoleFrameThenErrorNoReplay(t *testing.T) {
 	calls := map[string]int{}
 	const roleThenErr = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n" +
 		"data: {\"error\":{\"message\":\"rate limited\",\"code\":6004}}\n\n" +
@@ -870,14 +868,14 @@ func TestChatStreamRoleFrameThenErrorRotates(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`)))
-	if rec.Code != 200 {
+	if rec.Code != 429 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
-		t.Errorf("calls=%v want bad=1 good=1", calls)
+	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
+		t.Errorf("calls=%v want bad=1 good=0", calls)
 	}
-	if body := rec.Body.String(); strings.Contains(body, "rate limited") || !strings.Contains(body, "你好") {
-		t.Fatalf("客户端不应看到被否决的 error 帧，且应拿到健康号正文：%q", body)
+	if body := rec.Body.String(); !strings.Contains(body, "rate limited") || !strings.Contains(body, "6004") || strings.Contains(body, "你好") {
+		t.Fatalf("客户端应收到原始限流错误，不应收到健康号正文：%q", body)
 	}
 	assertModelCooling(t, p, "bad", "glm-5.2", time.Minute)
 }
@@ -1099,10 +1097,10 @@ func TestChatStickyFollowsFinalSuccess(t *testing.T) {
 		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
 	)
-	// 先把会话预绑定到 bad（模拟历史粘性），bad 失败、good 成功 → 绑定应切到 good。
+	// 先把会话预绑定到 bad（模拟历史粘性），bad 明确拒收、good 成功 → 绑定应切到 good。
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		if authz == "Bearer at-bad" {
-			return 500, `{"code":500}`, false
+			return 429, `{"code":429}`, false
 		}
 		return 200, sseOK, true
 	})

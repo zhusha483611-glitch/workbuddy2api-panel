@@ -2,13 +2,14 @@
 // wb_egress.py / issue #271）。
 //
 // 钉住两件事：
-//   1. 直连路径的传输层失败记在**出口**上，不记在账号上——一次链路抖动不该把
-//      恰好被轮转到的号逐个降权（hub 现场：4 小时 196 次 URLError 降权 13 个号）。
-//   2. 阶梯是秒级且封顶 15s；连续失败到 egressGiveUpStreak 后不再换号重试。
+//  1. 直连路径的传输层失败记在**出口**上，不记在账号上——一次链路抖动不该把
+//     恰好被轮转到的号逐个降权（hub 现场：4 小时 196 次 URLError 降权 13 个号）。
+//  2. 阶梯是秒级且封顶 15s；连续失败到 egressGiveUpStreak 后不再换号重试。
 package server
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,7 +60,7 @@ func egressTransportErrUpstream(calls *int) *upstream.Client {
 	return &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			*calls++
-			return nil, errors.New("dial tcp: connection refused")
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 		})},
 		ChatBaseCN:    "https://fake.example",
 		BillingBaseCN: "https://fake.example",

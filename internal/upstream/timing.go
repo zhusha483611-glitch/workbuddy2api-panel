@@ -106,18 +106,12 @@ type attemptBody struct {
 	observe   func(ChatTiming)
 	line      []byte
 	skip      bool
-	done      bool
+	done      bool // [DONE] ends accounting, not the HTTP tail drain needed for connection reuse.
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func (b *attemptBody) Read(p []byte) (int, error) {
-	b.mu.Lock()
-	done := b.done
-	b.mu.Unlock()
-	if done {
-		return 0, io.EOF
-	}
 	n, err := b.ReadCloser.Read(p)
 	b.mu.Lock()
 	if b.observe != nil {
@@ -183,15 +177,11 @@ func attemptNumber[T int64 | float64](raw json.RawMessage) *T {
 }
 
 func (b *attemptBody) endLine() {
-	line := bytes.TrimSpace(b.line)
+	data, ok := bytes.CutPrefix(b.line, []byte("data:"))
 	b.line = b.line[:0]
 	if b.skip {
 		b.skip = false
 		return
-	}
-	data, ok := bytes.CutPrefix(line, []byte("data:"))
-	if !ok {
-		data = line
 	}
 	if ok && bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		b.done = true

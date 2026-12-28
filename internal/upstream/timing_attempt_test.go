@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -265,25 +267,47 @@ func TestAttemptFrameError(t *testing.T) {
 	}
 }
 
-type attemptReadCounter struct {
-	io.ReadCloser
-	reads int
-}
-
-func (r *attemptReadCounter) Read(p []byte) (int, error) {
-	r.reads++
-	return r.ReadCloser.Read(p)
-}
-
 func TestAttemptDoneStopsReads(t *testing.T) {
-	const frame = "data: [DONE]\n\n"
-	src := &attemptReadCounter{ReadCloser: io.NopCloser(strings.NewReader(frame))}
-	body := &attemptBody{ReadCloser: src, observe: func(ChatTiming) {}}
+	const answer = `data: {"id":"kept","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}`
+	tail := strings.NewReader("data: {\"usage\":{\"total_tokens\":999}}\n\n")
+	src := io.MultiReader(strings.NewReader(" data: [DONE]\n\n"), strings.NewReader(answer+"\r\n\r\ndata:\t[DONE] \r\n\r\n"), tail)
+	var got ChatTiming
+	body := &attemptBody{ReadCloser: io.NopCloser(src), observe: func(v ChatTiming) { got = v }}
 	rc := monitorBody(body, time.Minute, func() {})
-	data, err := io.ReadAll(rc)
+	resp, err := Aggregate(rc)
+	if err != nil || resp["id"] != "kept" || int64(tail.Len()) != tail.Size() {
+		t.Errorf("aggregate id=%v err=%v unread tail=%d", resp["id"], err, tail.Len())
+	}
 	rc.Close()
-	if err != nil || string(data) != frame || src.reads != 1 {
-		t.Fatalf("data=%q err=%v underlying reads=%d", data, err, src.reads)
+	if tail.Len() != 0 || got.Finish != "stop" || got.TotalTokens != nil {
+		t.Fatalf("after close: unread tail=%d timing=%+v", tail.Len(), got)
+	}
+}
+
+func TestAttemptConnReusedAfterDone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(20 * time.Millisecond) // HTTP chunked EOF arrives after SSE [DONE].
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, IdleTimeout: time.Minute}
+	meta := ChatMeta{Behavior: &ChatBehavior{Observe: func(ChatTiming) {}}}
+	var reused bool
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) { reused = i.Reused }})
+	for range 2 {
+		rc, _, _, err := c.ChatStreamContext(ctx, &auth.Auth{UID: "u"}, []byte(attemptRequest), "", meta, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Aggregate(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !reused {
+		t.Fatal("second observed request did not reuse the connection")
 	}
 }
 

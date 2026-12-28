@@ -92,22 +92,22 @@
 | D7 | DONE | G3 | reader | S/continue、toolonly、narration、browser_complete：增强模式也必须尊重结构化工具禁令 | `none` 加工具历史、短答与 20k 用量不触发催促；不以文本推断授权，不能扩张客户端工具权限。S | a55dd50;ReaderTool 13 项及 S 两次通过;主审通过 |
 | D8 | DONE | D1,D2,D7 | handler | S/handler、U/sse、truncation：统一三条回程对上游原生工具批次的显式禁令、点名、并发约束，防误交付；本项专属测试与 continue_test 中断流断言 | 上游违背 none、点名或禁并行时无可执行片段，正常原生调用仍交付；三路径一致。S U | 50a6920+86fd6b8;NativeReturn 45 项、Legacy/Choice/Flush、S U 两次通过;主审通过 |
 | G4 | DONE | D5,D6,D8 | main | 主代理：串联托管入口和出站工具约束；核验路由、权限、预算均先于副作用 | 增强授权缺一即失效；外部结果内含指令仍是数据；混合工具及不支持组合明确失败，无重复执行。S U | a3af61a;117 项、S U 两次、定向 race 77 项;独立返工复核与主审通过 |
-| E1 | RUN | G4 | handler | S/handler、advisory、backoff，U/sse、truncation 仅重放否决状态：核对传输、上游错误、首帧否决、空流的重试资格与上限 | 确认未接受才安全重试；已发请求超时、部分输出、断流、取消、内容拒绝不盲重放；租约不泄漏。S | pi-E1;6ee1b44;../fidelity-E1;保留反例并纳入 E7 前置修复 |
+| E1 | DONE | G4 | handler | S/handler、advisory、backoff，S/continue:frame 仅粘帧否决、U/sse、truncation、timing 仅重放否决与原文传递：核对传输、上游错误、首帧否决、空流的重试资格与上限 | 确认未接受才安全重试；已发请求超时、部分输出、断流、取消、内容拒绝不盲重放；租约不泄漏。S | 5760024+2188e73;定向 137 项、race 22 项、S U 合入前后通过;主审通过 |
 | E2 | DONE | G4 | listing | S/listing、codexmodels、modelsdev_shape、realmroute：按 A3 能力生成目录及候选判定 | 工具、视觉、并行、结构化、推理等硬约束不因切换域/别名而丢失；未知不充当可用备选。S | 1faadf6;E2、目录路由与 S 合入前后通过;主审通过 |
-| E3 | RUN | G4 | client | U/client、timing、proxy 与 internal/proxypool/transport（只接模型尝试边界）：在真实模型出站边界记录每次调用的来源、时延、结果与原始终态 | 请求构造失败不计已发送，传输失败不计已生成；并发、超时和取消不串号或双计。U | pi-E3;4ec992e;../fidelity-E3;退回 bd2b32b 代理逐跳观测与隐式重定向 |
+| E3 | DONE | G4 | client | U/client、timing、proxy 与 internal/proxypool/transport（只接模型尝试边界）：在真实模型出站边界记录每次调用的来源、时延、结果与原始终态 | 请求构造失败不计已发送，传输失败不计已生成；并发、超时和取消不串号或双计。U | 6218506+97ba4ce;TestAttempt、定向 race、U 合入前后及 S U 集成通过;主审通过 |
 | E4 | DONE | G4 | event | S/logging、metrics_prom：沿用 requestTrace，关联 A4 的观测字段与请求归档 | 关日志不改变行为；缺失值区别于零；旧统计兼容，日志和指标不含正文或高基数敏感标签。O S | bc0fc15;E4 四项、O S 合入前后通过;主审通过 |
-| E5 | TODO | E1,E2 | handler | S/handler：把同一能力判定接到路由、别名、主动降级、模型限流和无账号备用出口 | 仅明确允许且能力满足才切模型；点名模型不静默替换；不兼容则保留原错误，记录实际服务模型。S | - |
+| E5 | DONE | E1,E2 | handler | S/handler：把同一能力判定接到路由、别名、主动降级、模型限流和无账号备用出口 | 仅明确允许且能力满足才切模型；点名模型不静默替换；不兼容则保留原错误，记录实际服务模型。S | 16c9212;定向 77 项及 race、S 合入前后通过;主审通过 |
 | E7 | DONE | G4 | reader | S/continue、starved、browser_complete、toolonly、narration：停止增强分段断流盲重试及失败后再次换段，拒绝与终态冲突不得增强 | 主段/后续段无终态、失败降级、拒绝均不再发，合法 length 仍可显式续写；保留已计费用量与取消。S | dc245e4;E7、Continue、ReaderTool、S 合入前后通过;主审通过 |
-| E6 | TODO | E3,E4,E7 | reader | S/continue、searchtool、imagetool：分段、托管探测和工具执行分类记账 | 首次、探测、续写、被丢弃段、工具执行、关闭连接逐项核对；已知用量不漏不重。S O | - |
-| E8 | TODO | G4 | payload | U/headers、payload、reasoning_mirror、sanitize：在原准备过程内标记真实发生的增强变换；供 G5 接线 | 仅实际发生的 history、prompt、budget、thinking，Native/无操作不误报；纯原因码，普通请求不加整段解析。U | - |
-| E9 | TODO | E4 | responses | S/responses、messages：从协议实际交付出口记录归档返回终态 | Responses completed/incomplete/failed 与 Messages end_turn/refusal/tool_use/max_tokens/error 覆盖同步、流式和伪流，关日志不影响行为。S | - |
-| G5 | TODO | E5,E6,E8,E9 | main | 主代理：接通 S/handler 各路径、请求事件和最终账单，复核原始与客户端终态 | 用假 Transport 计数对账：普通 1、拒绝前 0、显式多段按实际次数；`attempts` 不替代真实调用数。S U O | - |
-| F1 | TODO | G5 | panel | P/config、index.html、app.js：模式、逐项授权、冲突提示、重启提示与生效策略 | Native 下增强不可误开；往返保存不丢未展示键、环境托管值或旧设置；键盘可操作。P C | - |
-| F2 | TODO | F1 | panel | P/index.html、app.js：在请求事件中显示变换原因、模型、终态、尝试与账单差异 | 新旧记录都能展示；未知不显示为零，转义动态内容；不需要开启上下文归档。P O | - |
-| F3 | TODO | G5 | docs | 根 `README.md`：纠正提示词默认值，列模式、旧配置迁移、能力限制、回滚与自检 | 示例与 `config.example.json`、实际运行值一致；说明 native 不等于上游支持所有能力。C | - |
-| F4 | TODO | G5 | fixtures | S 新增跨协议端到端测试：按矩阵覆盖三路径与状态回放、并发热改、断开和预算 | 断言原始输入、最终出站、下游事件、调用数、用量五个观测点；自带假数据，不需本机服务。S | - |
-| F5 | TODO | G5 | config | C 配置迁移与回滚演练测试：旧文件、新文件、保存、重启、损坏回退 | 临时目录演练两次升级和还原；强制规则不静默失效，无真实文件或进程变更。C | - |
-| G6 | TODO | F2,F3,F4,F5 | main | 主代理：独立终审、清点入口与测试、执行最终门禁、记录可回退检查点 | 所有前置有证据；全量、竞态、夹具、构建、面板检查均通过；报告风险和未实测项，不自动发布。ALL | - |
+| E6 | DONE | E3,E4,E7 | reader | S/continue、searchtool、images:imageGenerate；主代理接线 S/handler、logging、换段与探测调用点、U/timing 段内多帧用量、U/proxy 托管工具出站观测：分段、托管探测和工具执行分类记账 | 首次、探测、续写、被丢弃段、工具执行、关闭连接逐项核对；已知用量不漏不重。S O | bd32017+25816f0;TestE6 6 项及 hosted 4 项、U/S 合入全包 1630 顶层/2842 含子测试、定向 race 189/507、OfficialParity 通过;主审通过
+| E8 | DONE | G4 | payload | U/headers、payload、reasoning_mirror、sanitize：在原准备过程内标记真实发生的增强变换；供 G5 接线 | 仅实际发生的 history、prompt、budget、thinking，Native/无操作不误报；纯原因码，普通请求不加整段解析。U | c97ac1a;E8 13 项、U 合入前后通过;主审通过 |
+| E9 | DONE | E4 | responses | S/responses、messages：从协议实际交付出口记录归档返回终态 | Responses completed/incomplete/failed 与 Messages end_turn/refusal/tool_use/max_tokens/error 覆盖同步、流式和伪流，关日志不影响行为。S | 387da57;协议定向 104 项、race 13 项、S 合入前后通过;主审通过 |
+| G5 | DONE | E5,E6,E8,E9 | main | 主代理：接通 S/handler 各路径、请求事件和最终账单，复核原始与客户端终态 | 用假 Transport 计数对账：普通 1、拒绝前 0、显式多段按实际次数；`attempts` 不替代真实调用数。S U O | b94c374+33fa5e9;定向 80 项、独立复验 50 项 ×3、S U O 及 race 合入前后、全仓与 OfficialParity 通过;主审通过 |
+| F1 | DONE | G5 | panel | P/config、index.html、app.js、task_frontend_test 仅补表单桩，主代理接线 P/panel、C/main 与 livecfg/behavior（启动快照、有效授权名、保存保留数字）：模式、逐项授权、冲突提示、重启提示与生效策略 | Native 下增强不可误开；往返保存不丢未展示键、环境托管值或旧设置；键盘可操作。P C | be0fe7b → 05f13e0;复验 36 项、P C 合入前后通过;主审通过 |
+| F2 | DONE | F1 | panel | P/index.html、app.js：在请求事件中显示变换原因、模型、终态、尝试与账单差异 | 新旧记录都能展示；未知不显示为零，转义动态内容；不需要开启上下文归档。P O | 5e19048 → bc3ae6c;复核 12 项、P O 合入前后通过;主审通过 |
+| F3 | DONE | G5 | docs | 根 `README.md`：纠正提示词默认值，列模式、旧配置迁移、能力限制、回滚与自检 | 示例与 `config.example.json`、实际运行值一致；说明 native 不等于上游支持所有能力。C | 748505a → 0eff9fd;默认示例与 12 项授权比对、C 合入前后通过;主审通过 |
+| F4 | DONE | G5 | fixtures | S 新增跨协议端到端测试：按矩阵覆盖三路径与状态回放、并发热改、断开和预算 | 断言原始输入、最终出站、下游事件、调用数、用量五个观测点；自带假数据，不需本机服务。S | f874bb3 → 692fe0c;定向与 race 各 105 项、S 合入前后通过;主审通过 |
+| F5 | DONE | G5 | config | C 配置迁移与回滚演练测试：旧文件、新文件、保存、重启、损坏回退 | 临时目录演练两次升级和还原；强制规则不静默失效，无真实文件或进程变更。C | e3093ca;两轮演练、复核定向 ×2、C 合入前后通过;主审通过 |
+| G6 | DONE | F2,F3,F4,F5 | main | 主代理：独立终审、清点入口与测试、执行最终门禁、记录可回退检查点 | 所有前置有证据；全量、竞态、夹具、构建、面板检查均通过；报告风险和未实测项，不自动发布。ALL | 5efa4d5+e9ced4a;ALL 合入前后通过，回退副本 120 项;主代理独立二审通过，限离线 |
 <!-- /queue -->
 
 ## 必测反例与验收矩阵
@@ -201,3 +201,19 @@ go build ./...
 - E4 / 4ec992e → bc0fc15 / TestE4 四组、归档与指标、O S 独立复核与合入后通过。核对快照复制、旧 attempts、0 与未知、低基数固定标签、非聊天入口不记；G5 接入真实回调和协议终态。
 - E2 / 4ec992e → 1faadf6 / TestE2Candidate、TestE2Catalog 及模型目录、路由与 S 独立和集成 492998f 通过。候选需有明确硬能力证据；原模型未知不拒绝。6004 行为待 E5 使用 candidateAllowed；G5 清理 modelList 中不再需要的静态猜值计算。
 - E7 / 370f422 → dc245e4 / 主审与独立预检发现增强断流仍二次生成；首段及后续 EOF、换段 403/500/超时、拒绝与冲突终态反例修复。E7、Continue、ReaderTool、账单及 S 合入前后通过；E1 初次仅交付失败反例，基线更新至 6ee1b44 接续处理。
+- E8 / 1fe25b7 → c97ac1a / TestE8Changes 13 项及 U 独立复核与合入后通过。核对增强实际改动、无操作、无授权、失败、准备解析次数，G5 绑定请求级 NoteChange。
+- E3 / eb19ce9 → 6218506 + 97ba4ce / 隔离复跑 TestAttempt 10 组及 race、U 合入前后通过。核对 DONE 后仅排空连接、不再计量，异常 usage 不吞终态。原基线 TestChatClientAbortNoPenalty 将预取消误作在途取消，单独取 c15ee44 的该项测试覆盖两种时机；取消定向 race 4 项、S U、proxypool 和 TestOfficialParity 通过。
+- E1 复核 / 552fe4b 原 S U 通过；加入 E1-4 工作树新增反例后 `go test -count=1 ./internal/server -run '^TestE1Replay$'` 有 35 项调用 2 次而非 1 次。S/handler:chatRejected、U/sse:StreamHint 与 aggregate 需拒绝不明确的限流码、已有生成证据及冲突终态的重放。未合入重试逻辑。
+- E9 复核 / 53e3ecd 的 TestE9TerminalFlushError 加新断言复现终帧写出前可回放；工作树修复叠加 97ba4ce 后 S 与协议定向通过。独立反例：TestE9Undelivered 的同步 Responses 加 `store:true` 并断言写失败后存储为空，S/responses:flushJSON 仍留下可 GET、续链的记录。应只在写成功后归档，失败清理。未合入。
+- E9 / 97ba4ce → 387da57 / 接管 E9-3 快照，TestE9Undelivered 先复现同步写失败残留 1 条，改为完整写入或终帧 Flush 成功才归档；交付中取消冲突，失败清理。独立提交快照协议 104 项、定向 race 13 项、S 合入前后通过。本轮无子代理工具，独立工作树串行开发、测试并发，外网隔离。
+- E1 / 97ba4ce → 5760024 → 2188e73 / 重现 E1-4 35 项重复出站，精确解析拒收业务码，在错误归一化前保留原始数值；粘帧、损坏分片、拒绝和冲突终态否决重放，断流不触发救援。独立定向 137 项、race 22 项、S U 合入前后通过。明确拒收的 6004 允许重试，切模型能力校验仍归 E5。
+- E6 / 2188e73 → bd32017 → 25816f0 / 接通主请求、advisory 重试、长度/救援/被丢弃段、托管探测、搜索/出图副作用和关闭收口；U/timing 段内重复 usage 按 prompt 取末值、completion/credit 累加，U/proxy 只在真实 HTTP 出站边界记工具执行。`TestE6` 6 项、相关 U/S 全包 1630 顶层/2842 含子测试、定向 race 189/507、`TestOfficialParity` 通过；无真实上游。
+- E5 / 25816f0 → 16c9212 / 复现 G4 的工具请求 6004 后发给不支持工具的 b；修复后首次保留 429 原文，冷却期零出站。复核显式域点名、裸名映射、能力未知、托管、主动降级、两种顺序与不兼容跳过、账单模型。定向 77 项及 race、S 合入前后通过。无子代理工具，主代理独立工作树串行、二遍复核。
+- G5 / 16c9212 → b94c374 → 33fa5e9 / 假 Transport 独立核对普通 1、前拒 0、续写 2（attempts 1、账单 42、可见 32）、托管探测与工具分计、取消与交付失败保留实扣。主代理串行二审，独立反例退回 U/timing:observeData、usage:load，`go test -count=1 ./internal/server ./internal/usage -run '^TestG5(MissingErrorUsage|PartialCreditRollup)$'` 先红后绿，已生成错误计缺失、v4 纯积分桶不混入单价；旧混合桶不能追溯拆分。原基线复现 models_stale_test 并发计数竞态，改原子计数。定向 80 项、独立复验 50 项 ×3（含跨读转义/超限恢复等 3 项 overlay）、S U O 及 race、OfficialParity 合入前后通过；集成 `go test -count=1 -timeout=180s ./...` 34 包通过、2 包无测试。回退前备份 v5 用量文件，旧程序写回会丢失未配对积分字段。未接真实上游。
+- F5 / 33fa5e9 → e3093ca / TestF5 确认新文件默认 native，旧开关不授权；临时副本两轮补键、保存、模拟重启（Load）、损坏回退 .bak、双坏拒绝、独立备份逐字节恢复。custom/append 缺授权和环境冲突拒绝，失败保存不改盘。TestF5 与 TestBehaviorMigration 复验 ×2、C 合入前后通过。未替换真实二进制。
+- F1 / 33fa5e9 → be0fe7b → 05f13e0 / GET 回显运行策略及请求同源有效授权；复核 native 禁用、授权清空、强制规则冲突、环境托管字段不回写、未知大整数保真。P 首跑 TestConfigSaveKeepsEnvironmentManagedAuthentication 的单函数桩缺依赖，补桩未改断言。定向复验 36 项、P C 合入前后通过。Node 表单操作与 HTTP 测试，未实机浏览器。
+- F3 / 33fa5e9 → 748505a → 0eff9fd / 比对 config.example.json 与 12 项授权，核查提示词、托管、断流和回退说明；cmd/server 定向 6 项、C 合入前后通过。文档自检命令随 F4 合入复跑通过（120 项含子测试）。
+- F4 / 33fa5e9 → f874bb3 → 692fe0c / 3 协议 × 3 路径 × 8 场景；另测 /messages、权限与额度、n=2、传输失败、状态续链与缓存键、写断及在途热改。初跑按契约区分 EOF/坏工具的显式错误与聚合不完整（真流 error、伪流 EOF 错误），传输中断无可用账号回 503。TestF4 和 race 各 105 项，复验含 ingress/replay 等 ×3 共 330 项，S 合入前后通过。短答 1k/50k/100k 为假上游报告值。
+- F2 / 05f13e0 → 5e19048 → bc3ae6c / 保留原 13 列，点行或按钮核对实际模型、出站/重试/续写/探测/工具、终态、变换、可见与账单 token、缺报和积分。复核缺字段、明确零、旧归档、动态转义和无上下文，定向 ×2 共 12 项、P O 合入前后通过。
+- G6 返工 / bc3ae6c → 5efa4d5 → e9ced4a / 首轮 race 在 P/models_busy_cache_test 的并行目录计数失败；33fa5e9 副本 `go test -race -count=10 ./internal/panel -run '^TestPanelModelsBusyFailureDoesNotBlockCache$'` 复现，改原子计数后 ×50 通过。C/main 将强制提示词文件缺失误判为首次启动，C/config 接受 null 配置及空白规则；`go test -count=1 ./cmd/server -run '^TestG6StartupRules$'` 先红后绿，现仅配置文件本身缺失才初装，规则缺失、空白及 null 配置拒绝启动。配置定向 ×5 共 140 项、独立 race ×3 共 39 项通过。
+- G6 / e9ced4a / 无分派工具，F 阶段主代理串行，独立工作树二遍复核，测试并行。清点四入口、主请求/托管/换段/后台、出站准备、浏览器过滤、三条回程、错误重放与两种协议写回；复核取消、归档、隐私、旧账单、缓存隔离与独立授权。合入前及合入后干净归档 ALL 通过：全仓 34 包通过、2 包无测试，race 6 包，OfficialParity、Go 构建、JS 语法、调度器 4 项、diff 检查通过。定向 377 顶层 / 1091 含子测试，另 4 包 127 项，均无跳过；面板与配置 34 项、文档自检 123 项、示例与授权 12/12。回退检查点 33fa5e9 临时归档叠加 F4/F5 测试，共 120 项通过；回退须配套恢复原配置与规则，隔离 v5 账本，旧检查点无本轮强制规则修复。仅 Node 与 HTTP 夹具，未实测浏览器、真实上游或进程替换，未发布。

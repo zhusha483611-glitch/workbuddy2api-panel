@@ -107,6 +107,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 			return result, err
 		}
 	}
+	defer rw.delivery.record(r)
 	h.serveChat(rw, r2, augment)
 	if r.Context().Err() != nil && !rw.hdrSent {
 		w.WriteHeader(499)
@@ -769,6 +770,7 @@ func anthropicErrorBody(status int, obj map[string]any) []byte {
 
 type messagesWriter struct {
 	http.ResponseWriter
+	delivery        protocolDelivery
 	stream          bool
 	noTools, serial bool
 	status          int
@@ -868,12 +870,12 @@ func (w *messagesWriter) flushJSON() {
 	}
 	if _, ok := obj["error"]; ok {
 		w.ResponseWriter.WriteHeader(status)
-		_, _ = w.ResponseWriter.Write(anthropicErrorBody(status, obj))
+		_, _ = protocolJSONWriter{w.ResponseWriter, &w.delivery, "error"}.Write(anthropicErrorBody(status, obj))
 		return
 	}
 	msg := w.completion(obj)
 	if msg == nil {
-		writeAnthropicError(w.ResponseWriter, http.StatusBadGateway, "api_error", "invalid upstream tool calls")
+		writeAnthropicError(protocolJSONWriter{w.ResponseWriter, &w.delivery, "error"}, http.StatusBadGateway, "api_error", "invalid upstream tool calls")
 		return
 	}
 	if len(w.prelude) > 0 {
@@ -889,7 +891,7 @@ func (w *messagesWriter) flushJSON() {
 		return
 	}
 	w.ResponseWriter.WriteHeader(status)
-	_, _ = w.ResponseWriter.Write(raw)
+	_, _ = protocolJSONWriter{w.ResponseWriter, &w.delivery, asString(msg["stop_reason"])}.Write(raw)
 }
 
 func (w *messagesWriter) allowCalls(n int) bool { return !w.noTools && n > 0 && (!w.serial || n == 1) }
@@ -1262,7 +1264,11 @@ func (w *messagesWriter) closeAndStop() error {
 	}); err != nil {
 		return err
 	}
-	return w.emit("message_stop", map[string]any{})
+	if err := w.emit("message_stop", map[string]any{}); err != nil {
+		return err
+	}
+	w.delivery.finish = stop
+	return nil
 }
 
 func (w *messagesWriter) emitError(msg, typ string) error {
@@ -1271,9 +1277,13 @@ func (w *messagesWriter) emitError(msg, typ string) error {
 	}
 	w.x.failed = true
 	w.x.done = true
-	return w.emit("error", map[string]any{
+	if err := w.emit("error", map[string]any{
 		"error": map[string]any{"type": typ, "message": msg},
-	})
+	}); err != nil {
+		return err
+	}
+	w.delivery.finish = "error"
+	return nil
 }
 
 func (w *messagesWriter) emit(event string, payload map[string]any) error {
@@ -1295,9 +1305,11 @@ func (w *messagesWriter) emit(event string, payload map[string]any) error {
 		w.hdrSent = true
 		w.status = http.StatusOK
 	}
-	if _, err := io.WriteString(w.ResponseWriter, "event: "+event+"\ndata: "+string(raw)+"\n\n"); err != nil {
+	frame := "event: " + event + "\ndata: " + string(raw) + "\n\n"
+	if n, err := io.WriteString(w.ResponseWriter, frame); err != nil {
 		return err
+	} else if n != len(frame) {
+		return io.ErrShortWrite
 	}
-	w.Flush()
-	return nil
+	return flushProtocol(w.ResponseWriter)
 }

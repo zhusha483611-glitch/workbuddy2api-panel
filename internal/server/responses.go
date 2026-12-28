@@ -38,6 +38,43 @@ func (h *Handler) responsesWebsocketUnsupported(w http.ResponseWriter, r *http.R
 	http.Error(w, "websocket transport unsupported; use POST /v1/responses (set supports_websockets = false)", http.StatusUpgradeRequired)
 }
 
+// Record after serveChat installs the stat and the adapter finishes writing.
+// An empty finish clears any intermediate Chat terminal on disconnect.
+type protocolDelivery struct{ finish string }
+
+func (d *protocolDelivery) record(r *http.Request) {
+	if tr := requestTraceFrom(r); tr != nil {
+		tr.stat.setReturnedFinish(d.finish)
+	}
+}
+
+func flushProtocol(w http.ResponseWriter) error {
+	// The logging observer's Flush masks the underlying FlushError.
+	if obs, ok := w.(*responseObserver); ok {
+		w = obs.Unwrap()
+	}
+	err := http.NewResponseController(w).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil // Preserve writers without streaming support.
+	}
+	return err
+}
+
+// Shared write*Error helpers discard Write errors, so observe the JSON write itself.
+type protocolJSONWriter struct {
+	http.ResponseWriter
+	delivery *protocolDelivery
+	finish   string
+}
+
+func (w protocolJSONWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err == nil && n == len(p) && n > 0 {
+		w.delivery.finish = w.finish
+	}
+	return n, err
+}
+
 func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	body, berr := h.readBody(w, r)
 	if berr != nil {
@@ -77,6 +114,7 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(chat, &peek)
 	rw := &responsesWriter{ResponseWriter: w, stream: peek.Stream, meta: meta, state: st, store: h.respStore,
 		allowReasoningOnly: bodyDeclaresUserDeliveryTool(chat)}
+	defer rw.delivery.record(r)
 	defer rw.finish()
 	ctx := r.Context()
 	// 有状态请求先登记在途档案：cancel 要在上游第一个 chunk 到达前就生效（此时还没有
@@ -1394,6 +1432,7 @@ func respID(chatID string) string {
 
 type responsesWriter struct {
 	http.ResponseWriter
+	delivery           protocolDelivery
 	stream             bool
 	status             int
 	hdrSent            bool
@@ -1572,7 +1611,7 @@ func (w *responsesWriter) flushJSON() {
 	}
 	if _, hasErr := obj["error"]; hasErr {
 		w.ResponseWriter.WriteHeader(status)
-		_, _ = w.ResponseWriter.Write(w.body)
+		_, _ = protocolJSONWriter{w.ResponseWriter, &w.delivery, "failed"}.Write(w.body)
 		w.discardRecord()
 		return
 	}
@@ -1594,13 +1633,20 @@ func (w *responsesWriter) flushJSON() {
 	if resp["status"] != "incomplete" && !w.allowReasoningOnly && !w.probeAnswer && responsesReasoningOnly(raw) {
 		log.Printf("WARN: [responses] 非流式：上游只返回思考、正文与工具调用皆空 → 502 empty_reasoning_only（交客户端重试）")
 		w.discardRecord()
-		writeOpenAIError(w.ResponseWriter, http.StatusBadGateway, "empty_reasoning_only",
+		writeOpenAIError(protocolJSONWriter{w.ResponseWriter, &w.delivery, "failed"}, http.StatusBadGateway, "empty_reasoning_only",
 			"upstream returned reasoning without output text; retry")
 		return
 	}
-	w.archive(resp, responseStatusOf(resp))
+	if w.archiving() && !w.store.beginDelivery(w.state.id) {
+		return
+	}
 	w.ResponseWriter.WriteHeader(status)
-	_, _ = w.ResponseWriter.Write(raw)
+	if n, err := w.ResponseWriter.Write(raw); err != nil || n != len(raw) {
+		w.discardRecord()
+		return
+	}
+	w.delivery.finish = responseStatusOf(resp)
+	w.archive(resp, w.delivery.finish)
 }
 
 // responseStatusOf 取成品对象自己的 status（缺省按 completed：上游正常收尾才会走到这里）。
@@ -2188,8 +2234,7 @@ func (w *responsesWriter) emitCompleted() error {
 	if w.x.completed || w.x.failed {
 		return nil
 	}
-	// 已被 cancel 抢先置为终态：不再补一条 completed（同一条响应两个终态）。
-	if w.cancelled() {
+	if w.archiving() && !w.store.beginDelivery(w.state.id) {
 		return nil
 	}
 	// 上游把整轮预算花在思考上、正文与工具调用全空：说 response.completed 等于告诉
@@ -2250,9 +2295,13 @@ func (w *responsesWriter) emitCompleted() error {
 	if w.x.usage != nil {
 		resp["usage"] = convertUsage(w.x.usage)
 	}
-	// 成品先落库再发事件：客户端收到 completed 后立刻 GET 该 id 时档案必须已就位。
+	if err := w.emit(typ, map[string]any{"response": resp}); err != nil {
+		w.discardRecord()
+		return err
+	}
 	w.archive(resp, status)
-	return w.emit(typ, map[string]any{"response": resp})
+	w.delivery.finish = status
+	return nil
 }
 
 // reasoningOnlyNoOutput 本轮是否「只有思考、没有正文与工具调用」。
@@ -2295,14 +2344,18 @@ func (w *responsesWriter) emitFailed(errObj any) error {
 	}
 	// 失败不落库（只有成品存档才有 GET 价值），顺手清掉在途档案，别让 404 的地方堵着。
 	w.discardRecord()
-	return w.emit("response.failed", map[string]any{
+	if err := w.emit("response.failed", map[string]any{
 		"response": map[string]any{
 			"id":     w.responseID(),
 			"object": "response",
 			"status": "failed",
 			"error":  errObj,
 		},
-	})
+	}); err != nil {
+		return err
+	}
+	w.delivery.finish = "failed"
+	return nil
 }
 
 // emitRaw 原样写一行 SSE（注释帧等无语义载荷）：不进事件序号、不改写内容，
@@ -2319,8 +2372,7 @@ func (w *responsesWriter) emitRaw(s string) error {
 	if _, err := io.WriteString(w.ResponseWriter, s); err != nil {
 		return err
 	}
-	w.Flush()
-	return nil
+	return flushProtocol(w.ResponseWriter)
 }
 
 func (w *responsesWriter) emit(typ string, payload map[string]any) error {
@@ -2346,11 +2398,13 @@ func (w *responsesWriter) emit(typ string, payload map[string]any) error {
 		w.hdrSent = true
 		w.status = http.StatusOK
 	}
-	if _, err := io.WriteString(w.ResponseWriter, "event: "+typ+"\ndata: "+string(raw)+"\n\n"); err != nil {
+	frame := "event: " + typ + "\ndata: " + string(raw) + "\n\n"
+	if n, err := io.WriteString(w.ResponseWriter, frame); err != nil {
 		return err
+	} else if n != len(frame) {
+		return io.ErrShortWrite
 	}
-	w.Flush()
-	return nil
+	return flushProtocol(w.ResponseWriter)
 }
 
 // ─────────────────────── Responses 有状态：存储与请求态解析 ───────────────────────
@@ -2622,6 +2676,22 @@ func (s *responsesStore) begin(rec *storedResponse) bool {
 	return true
 }
 
+// 交付期间拒绝取消，但要等 JSON 写完或 SSE 终帧 Flush 成功才允许 GET 和续链。
+func (s *responsesStore) beginDelivery(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec := s.byID[id]
+	if rec == nil {
+		return true // 超限未登记或已被淘汰，仍正常交付。
+	}
+	if rec.status != "in_progress" {
+		return false
+	}
+	rec.status = "delivering"
+	rec.cancel = nil
+	return true
+}
+
 // complete 落成品对象；已被 cancel 抢先置为 cancelled 时保留取消结果（取消先手赢，
 // 不能把用户已经取消的响应事后改写成 completed）。
 func (s *responsesStore) complete(id string, response map[string]any, status string) {
@@ -2653,13 +2723,12 @@ func (s *responsesStore) completeWithHistory(id string, response map[string]any,
 	s.evictLocked()
 }
 
-// discard 请求异常结束（客户端断开 / 上游错误未成形）时清掉在途档案：不能让一个
-// 永远 in_progress 的记录占着 TTL 和 GET。
+// discard 只清理未交付的档案，保留抢先取消的记录。
 func (s *responsesStore) discard(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.byID[id]
-	if !ok || rec.status != "in_progress" {
+	if !ok || (rec.status != "in_progress" && rec.status != "delivering") {
 		return
 	}
 	delete(s.byID, id)

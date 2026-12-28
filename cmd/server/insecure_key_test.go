@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // TestInsecureKeyWarning 空 api_key（完全不鉴权）与样例占位符 test_key 叠加
 // 非回环监听时的启动告警；强 key 或只听回环不告警。
@@ -22,6 +26,19 @@ func TestInsecureKeyWarning(t *testing.T) {
 		got := insecureKeyWarning(c.listen, c.apiKey)
 		if (got != "") != c.want {
 			t.Errorf("insecureKeyWarning(%q, %q) = %q, want 告警=%v", c.listen, redact(c.apiKey), got, c.want)
+		}
+	}
+}
+
+func TestLoadRejectsInsecureNonLoopbackConfig(t *testing.T) {
+	for _, key := range []string{"", "test_key"} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(`{"listen":"0.0.0.0:7863","api_key":"`+key+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Fatalf("Load accepted insecure key %q", key)
 		}
 	}
 }

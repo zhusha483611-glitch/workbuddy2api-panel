@@ -153,6 +153,27 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, total, expiring int64, ea
 	})
 }
 
+// SetExpiryBuckets updates only the authoritative future expiry buckets from a
+// package breakdown, preserving the independently refreshed aggregate balance.
+func (p *Pool) SetExpiryBuckets(uid string, buckets []ExpiryBucket) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	clean := sanitizeExpiryBuckets(buckets, time.Now())
+	e.expiryBuckets = clean
+	if len(clean) > 0 {
+		e.creditsEarliestExpiry = clean[0].ExpireAt
+		e.creditsEarliestRemaining = clean[0].Remain
+	} else {
+		e.creditsEarliestExpiry = time.Time{}
+		e.creditsEarliestRemaining = 0
+	}
+	p.dirty.Store(true)
+}
+
 // sanitizeExpiryBuckets 深拷贝并清洗：只保留有日期、未过期、正剩余的桶，按日期升序。
 // ExpireAt 缺失时按日期补当天 00:00（CST：上游按自然日切批次），保证排序与最早批次仍可用。
 func sanitizeExpiryBuckets(in []ExpiryBucket, now time.Time) []ExpiryBucket {

@@ -109,6 +109,7 @@
     "device_token": "",
     "device_token_file": "",
     "device_token_intl": false,
+    "device_token_max_len": 65536,
     "device_token_sdk_dir": "",
     "device_token_node": "",
     "passthrough_ip": false,

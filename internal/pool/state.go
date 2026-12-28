@@ -418,12 +418,13 @@ func (p *Pool) deductExpiryLocked(e *entry, d int64) {
 		return
 	}
 	left := d
+	now := time.Now()
 	for i := range e.expiryBuckets {
 		if left == 0 {
 			break
 		}
 		b := &e.expiryBuckets[i]
-		if b.Remain <= 0 {
+		if b.Remain <= 0 || (!b.ExpireAt.IsZero() && !b.ExpireAt.After(now)) {
 			continue
 		}
 		take := b.Remain
@@ -436,7 +437,7 @@ func (p *Pool) deductExpiryLocked(e *entry, d int64) {
 	// 清掉被扣穿的桶（保持升序；切片原地过滤）。
 	out := e.expiryBuckets[:0]
 	for _, b := range e.expiryBuckets {
-		if b.Remain > 0 {
+		if b.Remain > 0 && (b.ExpireAt.IsZero() || b.ExpireAt.After(now)) {
 			out = append(out, b)
 		}
 	}
@@ -1009,7 +1010,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CreditsEarliestRemaining: e.creditsEarliestRemaining,
 		// 拷贝一份：List 返回后 JSON 序列化在锁外进行，不能与 NoteModelCost 的
 		// 原地扣减共享底层数组（数据竞争）。
-		CreditsExpiryBuckets: append([]ExpiryBucket(nil), e.expiryBuckets...),
+		CreditsExpiryBuckets: futureExpiryBuckets(e.expiryBuckets, now),
 		Priority:             p.priorityOf(uid),
 		Share:                p.shareOf(uid),
 		Cooling:              now.Before(e.until) || now.Before(e.breakerUntil),
@@ -1071,6 +1072,22 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 	}
 	st.AuthState = authStateOf(e)
 	return st
+}
+
+func futureExpiryBuckets(in []ExpiryBucket, now time.Time) []ExpiryBucket {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ExpiryBucket, 0, len(in))
+	for _, b := range in {
+		if b.Remain > 0 && (b.ExpireAt.IsZero() || b.ExpireAt.After(now)) {
+			out = append(out, b)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // authStateOf 把分散在 disabled/reason/renewDead/sessionDeadFails 的认证状态归一成

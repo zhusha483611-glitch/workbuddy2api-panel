@@ -837,6 +837,8 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
 		e.a = a // 保留 credits/cooling 状态
+		// 凭证可能跨 realm 替换，按新账号域重算模型规则展开。
+		p.recomputeEntryRulesLocked(e)
 		return
 	}
 	if e, ok := p.parked[a.UID]; ok {
@@ -844,6 +846,8 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		delete(p.parked, a.UID)
 		e.a = a
 		p.byUID[a.UID] = e
+		// 暂存期间凭证可能换域，复活后必须恢复正确的 realm 规则集合。
+		p.recomputeEntryRulesLocked(e)
 		p.dirty.Store(true)
 		return
 	}

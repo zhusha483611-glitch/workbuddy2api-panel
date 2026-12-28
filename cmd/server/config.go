@@ -351,6 +351,8 @@ type Config struct {
 		DeviceTokenFile string `json:"device_token_file"`
 		// DeviceTokenIntl 国际版是否也发 X-Device-Token（默认 false：只发 CN，避免多号共用设备令牌被关联）。
 		DeviceTokenIntl bool `json:"device_token_intl"`
+		// DeviceTokenMaxLen 设备令牌最大字节数，缺省 64 KiB。
+		DeviceTokenMaxLen int `json:"device_token_max_len"`
 		// DeviceTokenSDKDir 非空 = 启用内置供给器：由本进程周期拉起本机 WorkBuddy 桌面端
 		// 自带的 native/turing-sdk 目录生成真实令牌（4 分钟刷新，失败 1 分钟重试），写入
 		// 内存全局推送槽位。本仓不下载、不分发 SDK / Node / Wine，目录须用户自备。
@@ -1086,6 +1088,7 @@ func Default() *Config {
 	c.Schedule.TaskSweepMinutes = 15
 	c.Schedule.WindowProbeEnabled = true
 	c.Upstream.TimeoutSeconds = 120
+	c.Upstream.DeviceTokenMaxLen = upstream.DeviceTokenMaxLen
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize()。
 	c.Upstream.HeaderTimeoutSeconds = 0
 	c.Upstream.IdleTimeoutSeconds = 0
@@ -1212,6 +1215,9 @@ func Load(path string) (*Config, error) {
 	applyAuthDirDefault(c)
 	if err := c.normalize(); err != nil {
 		return nil, err
+	}
+	if warn := insecureKeyWarning(c.Listen, c.APIKey); warn != "" {
+		return nil, fmt.Errorf("拒绝启动不安全配置：%s", warn)
 	}
 	if c.legacyBehavior {
 		log.Print("[config] 旧配置缺少 behavior；原续写、思考覆盖、历史裁剪和托管工具开关不构成授权，请核对 behavior.mode / allow")
@@ -1432,6 +1438,11 @@ func applyEnv(c *Config) {
 			c.Upstream.DeviceTokenIntl = b
 		}
 	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_LEN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.DeviceTokenMaxLen = n
+		}
+	}
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_SDK_DIR"); v != "" {
 		c.Upstream.DeviceTokenSDKDir = v
 	}
@@ -1580,7 +1591,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_TLS_FINGERPRINT", "upstream.tls_fingerprint", ""},
 		{"WB2A_CLIENT_VERSION", "upstream.client_version", ""}, {"WB2A_CLI_VERSION", "upstream.cli_version", ""},
 		{"WB2A_CLIENT_NAME", "upstream.client_name", ""}, {"WB2A_DEVICE_TOKEN", "upstream.device_token", ""},
-		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"}, {"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
+		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"}, {"WB2A_DEVICE_TOKEN_MAX_LEN", "upstream.device_token_max_len", "int"}, {"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
 		{"WB2A_SANITIZE_FINGERPRINTS", "features.sanitize_blacklist_fingerprints", "bool"},
 		{"WB2A_SANITIZE_BRAND_SCOPE", "features.sanitize_brand_scope", ""},
 		{"WB2A_BEHAVIOR_MODE", "behavior.mode", ""},
@@ -2086,6 +2097,9 @@ func (c *Config) normalize() error {
 	}
 	if c.Upstream.TimeoutSeconds <= 0 {
 		c.Upstream.TimeoutSeconds = 120
+	}
+	if c.Upstream.DeviceTokenMaxLen <= 0 {
+		c.Upstream.DeviceTokenMaxLen = upstream.DeviceTokenMaxLen
 	}
 	// header 缺省回落 timeout（保"首字节前换号"既有语义）；idle 缺省走内置大值。
 	// 任务书约定：0 一律视为"未设置"走默认，真正的"禁用"留待后续（避免歧义）。

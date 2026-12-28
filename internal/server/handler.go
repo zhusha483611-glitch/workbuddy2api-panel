@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/cst"
 	"github.com/misakano7545/workbuddy2api-panel/internal/httpauth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
@@ -726,6 +727,17 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// 行对照即可读出「探索→毕业」全链路（单一事实来源，不做双表示）。零回归只增键。
 	exploreEvents, exploreLast := h.cfg.Pool.CostExploreStatus()
 	budgetUsed, budgetLimit, budgetRejected, budgetLastReject := h.budget.snapshot()
+	todayUsed := float64(0)
+	todayByRealm := map[string]float64{}
+	if h.cfg.Usage != nil {
+		now := time.Now().In(cst.Loc)
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, cst.Loc)
+		snap := h.cfg.Usage.SnapshotWindow(usage.Window{From: today}, nil, nil)
+		todayUsed = snap.Totals.Credits
+		for _, row := range snap.ByRealm {
+			todayByRealm[row.Key] = row.Credits
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"accounts":       h.cfg.Pool.List(),
 		"total":          total,
@@ -750,10 +762,12 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		"credits": func() map[string]any {
 			available, snapshot, quota, byRealm := h.creditsSummary("")
 			return map[string]any{
-				"available": available,
-				"snapshot":  snapshot,
-				"quota":     quota,
-				"by_realm":  byRealm,
+				"available":           available,
+				"snapshot":            snapshot,
+				"quota":               quota,
+				"by_realm":            byRealm,
+				"today_used":          todayUsed,
+				"today_used_by_realm": todayByRealm,
 			}
 		}(),
 		"redis_mode": redisMode,

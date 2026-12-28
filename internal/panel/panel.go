@@ -2065,6 +2065,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 			it.Packages = packs
 			it.Remain = remain
 			it.Size = size
+			p.cfg.Pool.SetExpiryBuckets(s.UID, poolExpiryBuckets(upstream.ExpiryBucketsFromPackages(packs, time.Now())))
 			names := make([]string, 0, len(packs))
 			for _, pk := range packs {
 				names = append(names, pk.Name)

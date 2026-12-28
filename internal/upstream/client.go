@@ -3261,6 +3261,36 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	return out, sumRemain, sumSize, nil
 }
 
+// ExpiryBucketsFromPackages groups positive, future package balances by the
+// Shanghai calendar day on which they expire.
+func ExpiryBucketsFromPackages(packs []CreditPackage, now time.Time) []ExpiryBucket {
+	byDate := make(map[string]*ExpiryBucket)
+	for _, pk := range packs {
+		if pk.Remain <= 0 || pk.ExpiresAt <= 0 {
+			continue
+		}
+		end := time.UnixMilli(pk.ExpiresAt).In(softRateResetLoc)
+		if !end.After(now) {
+			continue
+		}
+		day := end.Format("2006-01-02")
+		if b, ok := byDate[day]; ok {
+			if end.Before(b.ExpireAt) {
+				b.ExpireAt = end
+			}
+			b.Remain += pk.Remain
+		} else {
+			byDate[day] = &ExpiryBucket{Date: day, ExpireAt: end, Remain: pk.Remain}
+		}
+	}
+	out := make([]ExpiryBucket, 0, len(byDate))
+	for _, b := range byDate {
+		out = append(out, *b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
+	return out
+}
+
 func (c *Client) UserResource(a *auth.Auth) (remain, total int64, err error) {
 	remain, total, _, err = c.UserResourceDetailed(a, 0)
 	return remain, total, err

@@ -805,10 +805,18 @@ func (m *responsesMeta) flatToolChoice(v any) any {
 		return nil
 	}
 	t, ok := v.(map[string]any)
-	if !ok || len(t) == 1 {
+	if !ok {
 		return v
 	}
 	typ, _ := t["type"].(string)
+	if len(t) == 1 {
+		switch typ {
+		case "none", "auto", "required":
+			return v
+		default:
+			return nil
+		}
+	}
 	if typ != "custom" && typ != "function" {
 		return nil
 	}

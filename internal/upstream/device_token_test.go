@@ -141,11 +141,12 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileTooLarge 文件超过 4KB 上限时忽略不注入。
+// TestDeviceTokenFileTooLarge 文件超过 64 KiB 上限时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
+	SetDeviceTokenMaxLen(DeviceTokenMaxLen)
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
-	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 5000)), 0o600); err != nil {
+	if err := os.WriteFile(fp, []byte(strings.Repeat("x", DeviceTokenMaxLen+1)), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	save := resetDeviceTokenFileCache(fp)
@@ -154,6 +155,21 @@ func TestDeviceTokenFileTooLarge(t *testing.T) {
 	c := &Client{DeviceTokenFile: fp}
 	if tok := c.resolveDeviceToken(a); tok != "" {
 		t.Errorf("resolveDeviceToken() = %q want empty (file too large)", tok)
+	}
+}
+
+func TestDeviceTokenFileAcceptsLongV3Token(t *testing.T) {
+	SetDeviceTokenMaxLen(DeviceTokenMaxLen)
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "device_token")
+	tok := "v3:" + strings.Repeat("a", 30*1024-3)
+	if err := os.WriteFile(fp, []byte(tok), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	save := resetDeviceTokenFileCache(fp)
+	defer save()
+	if got := (&Client{DeviceTokenFile: fp}).resolveDeviceToken(&auth.Auth{AccessToken: "at"}); got != tok {
+		t.Fatalf("resolveDeviceToken() len=%d want len=%d", len(got), len(tok))
 	}
 }
 
@@ -326,7 +342,7 @@ func TestDeviceTokenStatusMasksAndValidation(t *testing.T) {
 	if st.TokenLen != len(longTok) || st.Mode != "push_global" || st.Source != "push" {
 		t.Errorf("unexpected status: %+v", st)
 	}
-	for _, bad := range []string{"", "v3:abc\ndef", "v3:abc def", strings.Repeat("x", 5000)} {
+	for _, bad := range []string{"", "v3:abc\ndef", "v3:abc def", strings.Repeat("x", DeviceTokenMaxLen+1)} {
 		if _, err := c.SetPushedDeviceToken("", bad, 0); err == nil {
 			t.Errorf("SetPushedDeviceToken accepted invalid token (len=%d)", len(bad))
 		}

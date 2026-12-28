@@ -221,3 +221,10 @@ func TestResponsesD5Terminal(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesRejectsUnknownSingleKeyToolChoice(t *testing.T) {
+	_, _, _, err := responsesToChat([]byte(`{"input":"hi","tools":[{"type":"function","name":"x"}],"tool_choice":{"type":"function"}}`))
+	if err == nil {
+		t.Fatal("accepted unknown single-key function tool_choice")
+	}
+}

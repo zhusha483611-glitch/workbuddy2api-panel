@@ -1491,6 +1491,7 @@ $('btnActivityAll').onclick = async () => {
 /* 导出账号（issue #287）：走 fetch+blob 而不是 location.href——设了 api_key 时裸跳转
    带不上 Authorization 头，只会拿到 401。 */
 $('btnAccExport').onclick = async () => {
+  if (!confirm('导出账号凭证？文件包含 token，请妥善保管。')) return;
   const btn = $('btnAccExport');
   btn.disabled = true;
   try {
@@ -2124,7 +2125,7 @@ $('mdBody').addEventListener('click', async ev => {
   box.innerHTML = '<select style="max-width:150px">' + opts + '</select> ' +
     '<button class="xs primary" type="button" data-go="1">发</button> ' +
     '<button class="xs ghost" type="button" data-cancel="1">取消</button>';
-  cell.insertBefore(box, btn);
+  btn.parentElement.insertBefore(box, btn);
   const sel = box.querySelector('select');
   box.querySelector('[data-cancel]').addEventListener('click', () => box.remove());
   const go = box.querySelector('[data-go]');

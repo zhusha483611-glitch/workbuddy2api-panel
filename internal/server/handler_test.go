@@ -1957,6 +1957,28 @@ func TestStatusEndpoint(t *testing.T) {
 	}
 }
 
+func TestStatusCreditsTodayUsage(t *testing.T) {
+	rec := usage.New("")
+	now := time.Now()
+	rec.Add(now, "cn", "u1", "m", usage.Delta{Credit: 1.25, HasCredit: true}, true)
+	rec.Add(now, "global", "u2", "m", usage.Delta{Credit: 2.5, HasCredit: true}, true)
+	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: upstream.New(), Usage: rec})
+	recorder := httptest.NewRecorder()
+	h.ServeHTTP(recorder, httptest.NewRequest("GET", "/status", nil))
+	var body map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	credits := body["credits"].(map[string]any)
+	if credits["today_used"] != 3.75 {
+		t.Fatalf("today_used=%v", credits["today_used"])
+	}
+	byRealm := credits["today_used_by_realm"].(map[string]any)
+	if byRealm["cn"] != 1.25 || byRealm["global"] != 2.5 {
+		t.Fatalf("today_used_by_realm=%v", byRealm)
+	}
+}
+
 // TestStatusInFlightFull /status 透出满载计数：healthy 且占满在途的账号数。
 func TestStatusInFlightFull(t *testing.T) {
 	p := testPoolWith(

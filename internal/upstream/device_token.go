@@ -19,21 +19,45 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
 
 var (
-	errDeviceTokenTooLarge = errors.New("device token too large (max 4096 bytes)")
+	errDeviceTokenTooLarge = errors.New("device token too large")
 	errDeviceTokenInvalid  = errors.New("device token must be single-line visible ASCII")
 )
 
 // deviceTokenFileTTL 外部文件热读缓存：社区口径 5 秒（供给器 3–4 分钟刷新一次）。
 const deviceTokenFileTTL = 5 * time.Second
 
-// DeviceTokenMaxLen 令牌最大字节数。真机 v3 令牌实测 1.2–1.3KB，取社区口径 4KB 上限。
-const DeviceTokenMaxLen = 4096
+// DeviceTokenMaxLen 令牌默认最大字节数。真机 v3 令牌实测 1.2–1.3KB，保留足够空间给长令牌。
+const DeviceTokenMaxLen = 64 << 10
+
+var deviceTokenMaxLen atomic.Int64
+
+func init() { deviceTokenMaxLen.Store(DeviceTokenMaxLen) }
+
+// SetDeviceTokenMaxLen 设置设备令牌最大字节数。非正值恢复默认值。
+func SetDeviceTokenMaxLen(n int) {
+	if n <= 0 {
+		n = DeviceTokenMaxLen
+	}
+	deviceTokenMaxLen.Store(int64(n))
+}
+
+// SetDeviceTokenMaxLen keeps the client-scoped compatibility API used by callers.
+func (c *Client) SetDeviceTokenMaxLen(n int) { SetDeviceTokenMaxLen(n) }
+
+func currentDeviceTokenMaxLen() int {
+	n := deviceTokenMaxLen.Load()
+	if n <= 0 {
+		return DeviceTokenMaxLen
+	}
+	return int(n)
+}
 
 const (
 	deviceTokenStaleAfter    = 5 * time.Minute
@@ -64,7 +88,7 @@ func readDeviceTokenFile(path string) string {
 	if e, ok := dtFileCache.entries[path]; ok && now.Sub(e.readAt) < deviceTokenFileTTL {
 		return e.token
 	}
-	tok, err := readTrimmedFile(path, DeviceTokenMaxLen)
+	tok, err := readTrimmedFile(path, currentDeviceTokenMaxLen())
 	if err != nil {
 		tok = ""
 	}
@@ -110,7 +134,7 @@ func ValidDeviceToken(tok string) bool {
 // cleanDeviceToken 归一化并校验令牌文本（trim 首尾空白后判长度与可见 ASCII）。
 func cleanDeviceToken(raw string) (string, error) {
 	tok := strings.TrimSpace(raw)
-	if len(tok) > DeviceTokenMaxLen {
+	if len(tok) > currentDeviceTokenMaxLen() {
 		return "", errDeviceTokenTooLarge
 	}
 	if !ValidDeviceToken(tok) {

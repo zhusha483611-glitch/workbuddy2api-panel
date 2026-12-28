@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 )
 
 const promMetricsCap = 512
@@ -64,7 +65,10 @@ var promMetrics = struct {
 }{since: time.Now(), by: map[string]*promAcc{}}
 
 func noteProm(s *chatStat, total time.Duration) {
-	model := s.model
+	model := s.modelEff
+	if model == "" {
+		model = s.model
+	}
 	if model == "" {
 		model = "-"
 	}
@@ -80,7 +84,7 @@ func noteProm(s *chatStat, total time.Duration) {
 		promMetrics.by[model] = mm
 	}
 	mm.requests++
-	if s.status == http.StatusOK {
+	if s.status == http.StatusOK && (s.outcome == "" || s.outcome == reqlog.OutcomeSuccess) {
 		mm.success++
 	} else {
 		mm.failed++

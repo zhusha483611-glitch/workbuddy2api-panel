@@ -72,7 +72,7 @@ type Fidelity struct {
 	OriginalFinish   string   `json:"original_finish,omitempty"`
 	ReturnedFinish   string   `json:"returned_finish,omitempty"`
 	Changes          []string `json:"changes,omitempty"`        // gateway-defined reason codes only
-	VisibleTokens    *int64   `json:"visible_tokens,omitempty"` // client response usage.total_tokens
+	VisibleTokens    *int64   `json:"visible_tokens,omitempty"` // delivered total, including cache for Messages
 	BilledTokens     *int64   `json:"billed_tokens,omitempty"`  // sum of reported segment totals
 	MissingUsage     int      `json:"missing_usage"`            // segments whose total is not known
 }
@@ -357,8 +357,8 @@ func (t *ConvTotals) add(e Event) {
 	}
 	t.PromptTokens += e.PromptTokens
 	t.CompletionTokens += e.CompletionTokens
-	// Event 没有 HasTotal 位：上游给 total 就用，没给按 pt+ct 兜底（与 usage.Add 同口径）。
-	if e.TotalTokens > 0 {
+	// 新聊天事件只合计已知账单总量，不能把不完整的输入/输出拼成一段；旧记录保留兜底。
+	if e.TotalTokens > 0 || e.Fidelity != nil {
 		t.TotalTokens += e.TotalTokens
 	} else {
 		t.TotalTokens += e.PromptTokens + e.CompletionTokens

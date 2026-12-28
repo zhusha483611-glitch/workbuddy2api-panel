@@ -34,11 +34,16 @@ type ChatTiming struct {
 	// 模型/未知档位 → 空）。改写可能把它换成模型支持的最近档，行里显示的就是生效值。
 	Effort string
 	// Observe only: raw HTTP result and reported model metadata, never response text.
-	Status      int  // 0: transport failure before headers
-	FrameError  bool // HTTP 200 with a business error frame
-	Finish      string
-	TotalTokens *int64
-	Credit      *float64
+	Status                          int  // 0: transport failure before headers
+	FrameError                      bool // HTTP 200 with a business error frame
+	HasOutput                       bool // output before an error frame is not a rejection
+	Done                            bool // explicit [DONE], distinct from a raw finish_reason
+	Finish                          string
+	PromptTokens, CompletionTokens  *int64
+	CacheHitTokens, CacheMissTokens *int64
+	TotalTokens                     *int64
+	Credit                          *float64
+	Elapsed, TTFB                   time.Duration // RoundTrip 到关流、首个 data 帧；未收到帧时 TTFB 为零。
 }
 
 // Total 返回已测量的分段合计（未测量的段为零值，不计入）。
@@ -85,6 +90,7 @@ func (tr *chatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	v := tr.timing
 	v.Do = max(time.Since(start), time.Nanosecond)
+	v.Elapsed = v.Do
 	if err != nil || resp == nil {
 		tr.observe(v)
 		return resp, err
@@ -93,7 +99,7 @@ func (tr *chatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if resp.Body == nil {
 		tr.observe(v)
 	} else {
-		resp.Body = &attemptBody{ReadCloser: resp.Body, timing: v, observe: tr.observe}
+		resp.Body = &attemptBody{ReadCloser: resp.Body, timing: v, observe: tr.observe, start: start}
 	}
 	return resp, err
 }
@@ -101,15 +107,18 @@ func (tr *chatTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // Observe below the idle monitor so its bounded tail drain also sees usage.
 type attemptBody struct {
 	io.ReadCloser
-	mu                 sync.Mutex
-	timing             ChatTiming
-	observe            func(ChatTiming)
-	prompt, completion *int64 // 与 continueReader 一致：段内 prompt 取最新，输出按帧累加。
-	line               []byte
-	skip               bool
-	done               bool // [DONE] ends accounting, not the HTTP tail drain needed for connection reuse.
-	closeOnce          sync.Once
-	closeErr           error
+	mu         sync.Mutex
+	timing     ChatTiming
+	observe    func(ChatTiming)
+	start      time.Time
+	reportOnce sync.Once
+	line       []byte
+	skip       bool
+	compact    bool
+	strStart   int
+	escaped    bool
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func (b *attemptBody) Read(p []byte) (int, error) {
@@ -137,34 +146,79 @@ func (b *attemptBody) Close() error {
 }
 
 func (b *attemptBody) report() {
-	b.mu.Lock()
-	if b.observe != nil && len(b.line) != 0 {
-		b.endLine()
-	}
-	fn, v := b.observe, b.timing
-	b.observe = nil
-	b.line = nil
-	b.mu.Unlock()
-	if fn != nil {
-		fn(v)
-	}
+	// Close 必须等排空协程的读错误回调记完账，才能让请求归档。
+	b.reportOnce.Do(func() {
+		b.mu.Lock()
+		if len(b.line) != 0 {
+			b.endLine()
+		}
+		fn, v := b.observe, b.timing
+		b.observe = nil
+		b.line = nil
+		b.mu.Unlock()
+		if fn != nil {
+			v.Elapsed = time.Since(b.start)
+			fn(v)
+		}
+	})
 }
 
+// shortcut: 压缩长字符串后仍超过 1 MiB 的单行不采信；若上游改用超大数组帧，换流式解析。
 const maxAttemptLine = 1 << 20
 
 func (b *attemptBody) consume(p []byte) {
-	for !b.done && len(p) > 0 {
+	// HTTP 错误体可能是跨行 JSON 而非 SSE；ChatStreamContext 最多读取 1 MiB。
+	if b.timing.Status >= 400 {
+		b.line = append(b.line, p...)
+		return
+	}
+	for !b.timing.Done && len(p) > 0 {
 		line, rest, complete := bytes.Cut(p, []byte{'\n'})
-		if len(line)+len(b.line) > maxAttemptLine {
-			b.skip = true
+		if !b.compact && len(line)+len(b.line) > maxAttemptLine {
+			// 大帧可能把正文与账单放在同一行。只压缩观测副本，原始流照常交付。
+			prev := b.line
+			b.line, b.compact = b.line[:0], true
+			b.appendCompact(prev)
 		}
-		if !b.skip {
+		if b.compact {
+			b.appendCompact(line)
+		} else {
 			b.line = append(b.line, line...)
 		}
 		if complete {
 			b.endLine()
 		}
 		p = rest
+	}
+}
+
+// 超长 JSON 字符串在计量中只需知道非空。跨 Read 识别转义引号，不能把正文当成 usage。
+func (b *attemptBody) appendCompact(p []byte) {
+	const maxString = 4096
+	for _, c := range p {
+		if b.skip || len(b.line) >= maxAttemptLine {
+			b.skip = true
+			return
+		}
+		if b.strStart == 0 {
+			b.line = append(b.line, c)
+			if c == '"' {
+				b.strStart = len(b.line)
+			}
+			continue
+		}
+		if !b.escaped && c == '"' {
+			if len(b.line)-b.strStart > maxString {
+				b.line = append(b.line[:b.strStart], '~')
+			}
+			b.line = append(b.line, c)
+			b.strStart = 0
+			continue
+		}
+		b.escaped = !b.escaped && c == '\\'
+		if len(b.line)-b.strStart <= maxString {
+			b.line = append(b.line, c)
+		}
 	}
 }
 
@@ -177,26 +231,72 @@ func attemptNumber[T int64 | float64](raw json.RawMessage) *T {
 	return value
 }
 
+func attemptTokens(raw json.RawMessage) *int64 {
+	if len(raw) == 0 {
+		return nil
+	}
+	if n := attemptNumber[int64](raw); n != nil && *n >= 0 {
+		return n
+	}
+	// Some upstreams encode integral counters as 20.0.
+	if n := attemptNumber[float64](raw); n != nil && *n >= 0 && *n < math.MaxInt64 && math.Trunc(*n) == *n {
+		return new(int64(*n))
+	}
+	return nil
+}
+
 func (b *attemptBody) endLine() {
-	data, ok := bytes.CutPrefix(b.line, []byte("data:"))
+	line := b.line
 	b.line = b.line[:0]
+	b.compact, b.strStart, b.escaped = false, 0, false
 	if b.skip {
 		b.skip = false
 		return
 	}
-	if ok && bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
-		b.done = true
+	if b.timing.Status >= 400 {
+		if data := bytes.TrimSpace(line); bytes.HasPrefix(data, []byte("{")) {
+			b.observeData(data)
+			return
+		}
+		for part := range bytes.SplitSeq(line, []byte{'\n'}) {
+			b.observeLine(part)
+		}
 		return
 	}
+	b.observeLine(line)
+}
+
+func (b *attemptBody) observeLine(line []byte) {
+	data, ok := bytes.CutPrefix(line, []byte("data:"))
+	if !ok || b.timing.Done {
+		return
+	}
+	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+		b.timing.Done = true
+		return
+	}
+	if b.timing.TTFB == 0 {
+		b.timing.TTFB = time.Since(b.start)
+	}
+	b.observeData(data)
+}
+
+func (b *attemptBody) observeData(data []byte) {
 	checkError := b.timing.Status == http.StatusOK && (bytes.Contains(data, []byte(`"error"`)) || bytes.Contains(data, []byte(`"code"`)))
-	if !checkError && !bytes.Contains(data, []byte(`"usage"`)) && !bytes.Contains(data, []byte(`"finish_reason"`)) {
+	checkOutput := !b.timing.HasOutput && (bytes.Contains(data, []byte(`"choices"`)) || bytes.Contains(data, []byte(`"generated"`)))
+	if !checkError && !checkOutput && !bytes.Contains(data, []byte(`"usage"`)) && !bytes.Contains(data, []byte(`"finish_reason"`)) {
 		return
 	}
 	for _, part := range SplitConcatenatedJSON(string(data)) {
-		if checkError {
+		if checkError || checkOutput {
 			var obj map[string]any
-			if json.Unmarshal([]byte(part), &obj) == nil && streamFrameError(obj, part) != nil {
-				b.timing.FrameError = true
+			if json.Unmarshal([]byte(part), &obj) == nil {
+				if checkError && streamFrameError(obj, part) != nil {
+					b.timing.FrameError = true
+				}
+				if checkOutput && (frameHasClientOutput(obj) || HasGenerationEvidence(obj["error"]) || obj["generated"] == true) {
+					b.timing.HasOutput = true
+				}
 			}
 		}
 		var frame struct {
@@ -205,10 +305,8 @@ func (b *attemptBody) endLine() {
 			} `json:"choices"`
 			Usage json.RawMessage `json:"usage"`
 		}
-		if json.Unmarshal([]byte(part), &frame) != nil {
-			continue
-		}
-		if len(frame.Choices) > 0 && frame.Choices[0].Finish != "" {
+		// choices 类型错误不影响同一对象内独立、可验证的 usage。
+		if err := json.Unmarshal([]byte(part), &frame); err == nil && len(frame.Choices) > 0 && frame.Choices[0].Finish != "" {
 			b.timing.Finish = frame.Choices[0].Finish
 		}
 		var u struct {
@@ -216,33 +314,55 @@ func (b *attemptBody) endLine() {
 			Prompt     json.RawMessage `json:"prompt_tokens"`
 			Completion json.RawMessage `json:"completion_tokens"`
 			Credit     json.RawMessage `json:"credit"`
+			Hit        json.RawMessage `json:"prompt_cache_hit_tokens"`
+			Miss       json.RawMessage `json:"prompt_cache_miss_tokens"`
 		}
 		if len(frame.Usage) == 0 || json.Unmarshal(frame.Usage, &u) != nil {
 			continue
 		}
-		prompt, completion := attemptNumber[int64](u.Prompt), attemptNumber[int64](u.Completion)
-		if prompt != nil && *prompt >= 0 {
-			b.prompt = prompt
+		// 与 continueReader 一致：段内 prompt 取最新，输出和积分按帧累加。
+		v := &b.timing
+		prompt, completion := attemptTokens(u.Prompt), attemptTokens(u.Completion)
+		if prompt != nil {
+			v.PromptTokens = prompt
 		}
-		multi := completion != nil && *completion >= 0 && b.completion != nil
-		if completion != nil && *completion >= 0 {
-			if multi && *b.completion <= math.MaxInt64-*completion {
-				*completion += *b.completion
+		multi := completion != nil && v.CompletionTokens != nil
+		if completion != nil {
+			if multi && *v.CompletionTokens <= math.MaxInt64-*completion {
+				*completion += *v.CompletionTokens
 			}
-			b.completion = completion
+			v.CompletionTokens = completion
 		}
-		total := attemptNumber[int64](u.Total)
-		if total != nil && *total >= 0 {
-			b.timing.TotalTokens = total
+		total := attemptTokens(u.Total)
+		if total != nil {
+			v.TotalTokens = total
 		}
-		if (total == nil || multi) && (prompt != nil || completion != nil) && b.prompt != nil && b.completion != nil && *b.prompt <= math.MaxInt64-*b.completion {
-			b.timing.TotalTokens = new(*b.prompt + *b.completion)
+		if (total == nil || multi) && (prompt != nil || completion != nil) && v.PromptTokens != nil && v.CompletionTokens != nil && *v.PromptTokens <= math.MaxInt64-*v.CompletionTokens {
+			v.TotalTokens = new(*v.PromptTokens + *v.CompletionTokens)
 		}
-		if credit := attemptNumber[float64](u.Credit); credit != nil {
-			if b.timing.Credit != nil {
-				*credit += *b.timing.Credit
+		hit := attemptTokens(u.Hit)
+		// 对齐客户端缓存别名的优先级，兼容占位零值和嵌套的真实命中数。
+		if bytes.Contains(frame.Usage, []byte(`"cached_tokens"`)) || bytes.Contains(frame.Usage, []byte(`"cache_read_input_tokens"`)) {
+			var usage map[string]any
+			if json.Unmarshal(frame.Usage, &usage) == nil {
+				if n, ok := bestUsageCacheHitTokens(usage); ok && n < math.MaxInt64 && math.Trunc(n) == n {
+					hit = new(int64(n))
+				}
 			}
-			b.timing.Credit = credit
+		}
+		if hit != nil {
+			v.CacheHitTokens = hit
+		}
+		if miss := attemptTokens(u.Miss); miss != nil {
+			v.CacheMissTokens = miss
+		}
+		if credit := attemptNumber[float64](u.Credit); credit != nil && *credit >= 0 {
+			if v.Credit != nil {
+				*credit += *v.Credit
+			}
+			if !math.IsInf(*credit, 0) {
+				v.Credit = credit
+			}
 		}
 	}
 }

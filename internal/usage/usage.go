@@ -47,9 +47,9 @@ const (
 )
 
 // fileVersion 是 usage.json 的当前格式版本。版本 2 增加积分观测字段，版本 3
-// 增加模型生效倍率分区，版本 4 增加前缀缓存命中/未命中累计；
+// 增加模型生效倍率分区，版本 4 增加前缀缓存，版本 5 区分无 token 的积分。
 // 旧版本缺失字段按零值加载，旧数据不会丢弃。
-const fileVersion = 4
+const fileVersion = 5
 
 // bucket 一个 (时间片, realm, uid, model, rate) 的累计量。
 // JSON 字段名刻意取短，因为桶数量会随时间增长。
@@ -74,10 +74,10 @@ type bucket struct {
 	TPSN  int64   `json:"vn"` // 速率样本数
 	// CR 本片实测扣费积分（上游末帧 usage.credit 累计）。仅统计拿到 credit 的请求：
 	// 免费/限免请求记 0，没观测到 credit 的请求不参与，避免把"没测到"算成"没花钱"。
-	CR float64 `json:"cr"`
-	// CRN/CRT 同一次请求同时拿到 credit 与 token 的样本数/Token 合计（换算比例分母）。
-	CRN int64 `json:"cn,omitempty"`
-	CRT int64 `json:"ct,omitempty"`
+	CR       float64 `json:"cr"`
+	CRN      int64   `json:"cn,omitempty"` // 有积分的请求数，含确认免费
+	CRT      int64   `json:"ct,omitempty"` // 同时有积分和用量的 token 合计
+	Unpriced float64 `json:"cu,omitempty"` // 实扣但无法折算单价，旧桶默认 0
 }
 
 // file 落盘结构。
@@ -219,21 +219,21 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 	if d.HasCompletion {
 		b.CT += d.CompletionTokens
 	}
+	var tokens int64
 	if d.HasTotal {
-		b.TT += d.TotalTokens
-	} else if d.HasPromptTokens || d.HasCompletion {
-		// 上游没给 total：用 pt+ct 兜底，保证总量口径连续。
-		b.TT += d.PromptTokens + d.CompletionTokens
+		tokens = d.TotalTokens
+	} else if d.HasPromptTokens && d.HasCompletion {
+		// 只有两项都已知才能还原总量，缺失的一侧不是零。
+		tokens = d.PromptTokens + d.CompletionTokens
 	}
+	b.TT += tokens
 	if d.HasCredit {
 		b.CR += d.Credit
 		b.CRN++
-		// 比例只使用同一次请求同时具备 credit 与 token 的样本，避免把
-		// 仅 token 的旧记录或仅 credit 的观测混进分母。
-		if d.HasTotal {
-			b.CRT += d.TotalTokens
-		} else if d.HasPromptTokens || d.HasCompletion {
-			b.CRT += d.PromptTokens + d.CompletionTokens
+		if tokens > 0 {
+			b.CRT += tokens
+		} else {
+			b.Unpriced += d.Credit
 		}
 	}
 	if d.HasLatency {
@@ -317,6 +317,7 @@ func (r *Recorder) Rollup(now time.Time) {
 			dst.TPSN += src.TPSN
 			dst.CRN += src.CRN
 			dst.CRT += src.CRT
+			dst.Unpriced += src.Unpriced
 		}
 		delete(r.buckets, m.from)
 		folded++
@@ -412,8 +413,7 @@ type Agg struct {
 	AvgTPS        float64 `json:"avg_tokens_per_second"`
 	// Credits 窗口内实测扣费积分合计（上游 usage.credit；未观测到的请求不计）。
 	Credits float64 `json:"credits"`
-	// CreditSamples/CreditTokens：同时拿到 credit 与 token 的样本数与 Token 合计；
-	// CreditsPer1MTokens 按该分母换算（仅样本非空时有意义）。
+	// CreditSamples 统计所有已知积分；单价只使用同次有有效 token 的积分和用量。
 	CreditSamples      int64   `json:"credit_samples"`
 	CreditTokens       int64   `json:"credit_tokens"`
 	CreditsPer1MTokens float64 `json:"credits_per_1m_tokens"`
@@ -425,6 +425,7 @@ type Agg struct {
 // 正确加权（不能对每桶的均值再取平均），所以样本数留在这里。
 type aggAcc struct {
 	Agg
+	priced     float64
 	latSum     int64
 	latSamples int64
 	tpsSum     float64
@@ -442,6 +443,7 @@ func (g *aggAcc) add(b *bucket) {
 	g.Credits += b.CR
 	g.CreditSamples += b.CRN
 	g.CreditTokens += b.CRT
+	g.priced += b.CR - b.Unpriced
 	g.latSum += b.LatMs
 	g.latSamples += b.LatN
 	g.tpsSum += b.TPS
@@ -457,7 +459,7 @@ func (g *aggAcc) finish() Agg {
 		a.AvgTPS = g.tpsSum / float64(g.tpsSamples)
 	}
 	if g.CreditTokens > 0 {
-		a.CreditsPer1MTokens = g.Credits / float64(g.CreditTokens) * 1_000_000
+		a.CreditsPer1MTokens = g.priced / float64(g.CreditTokens) * 1_000_000
 	}
 	if total := g.CacheHitTok + g.CacheMissTok; total > 0 {
 		a.CacheHitRate = float64(g.CacheHitTok) / float64(total) * 100
@@ -501,6 +503,7 @@ type CreditAgg struct {
 
 type creditAcc struct {
 	CreditAgg
+	priced float64
 }
 
 func (a *creditAcc) add(b *bucket) {
@@ -508,6 +511,7 @@ func (a *creditAcc) add(b *bucket) {
 	a.Credits += b.CR
 	a.CreditSamples += b.CRN
 	a.CreditTokens += b.CRT
+	a.priced += b.CR - b.Unpriced
 	a.CacheHitTokens += b.CH
 	a.CacheMissTokens += b.CM
 }
@@ -515,7 +519,7 @@ func (a *creditAcc) add(b *bucket) {
 func (a *creditAcc) finish() CreditAgg {
 	out := a.CreditAgg
 	if a.CreditTokens > 0 {
-		out.CreditsPer1MTokens = a.Credits / float64(a.CreditTokens) * 1_000_000
+		out.CreditsPer1MTokens = a.priced / float64(a.CreditTokens) * 1_000_000
 	}
 	if total := a.CacheHitTokens + a.CacheMissTokens; total > 0 {
 		out.CacheHitRate = float64(a.CacheHitTokens) / float64(total) * 100

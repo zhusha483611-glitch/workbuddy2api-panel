@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"strings"
-	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
@@ -52,9 +51,8 @@ func toolProbeFunction(name string) map[string]any {
 
 type probeResponse struct {
 	resp, message map[string]any
-	uid, nick     string
+	uid           string
 	meta          upstream.ChatMeta
-	started       time.Time
 }
 
 // A probe can finish the turn, including after one or more tool results.
@@ -392,7 +390,6 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model, toolName string, 
 		return nil, fmt.Errorf("没有可用的 %s 账号", realm)
 	}
 	defer h.cfg.Pool.Release(a.UID)
-	started := time.Now()
 	meta := route.chat
 	if meta.Behavior == nil {
 		meta.Behavior = chatBehavior(ctx)
@@ -403,8 +400,8 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model, toolName string, 
 	if toolName == imageToolName {
 		reason = "hosted_image"
 	}
-	meta = route.stat.segmentMeta(meta, "probe", reason)
-	rc, status, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", meta, nil)
+	probe := route.stat.segmentMeta(meta, a, "probe", reason)
+	rc, status, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", probe, nil)
 	if err != nil {
 		var ue *upstream.Error
 		if errors.As(err, &ue) {
@@ -424,7 +421,7 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model, toolName string, 
 	if err != nil {
 		return nil, err
 	}
-	return &probeResponse{resp: obj, message: msg, uid: a.UID, nick: a.Nickname, meta: meta, started: started}, nil
+	return &probeResponse{resp: obj, message: msg, uid: a.UID, meta: meta}, nil
 }
 
 func firstChoiceMessage(obj map[string]any) (map[string]any, error) {

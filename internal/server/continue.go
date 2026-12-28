@@ -210,9 +210,7 @@ type continueReader struct {
 	switchable        int8
 	clientThinkingOff bool
 
-	// billed 已结束各段 usage 的纯求和（记账口径）。续写、各类救援每段都是一次单独计费的
-	// 上游调用，prompt 也是每段各算一次；客户端看到的 usage（见 mergeUsage）为了不虚报上下文
-	// 占用只取末段 prompt，记到账号 / 用量 / 预算上的必须是这一份。segUsage 当前段的 usage。
+	// 被丢弃段也要保留生成证据，否决重放；实际账单由 HTTP 观测独立记录。
 	billed   map[string]any
 	segUsage map[string]any
 	// narrationOff features.narration_enabled=false：整条预告式收尾救援不发起（issue #273）。
@@ -687,7 +685,7 @@ func (r *continueReader) openSegmentAsync(reason string, body []byte, onOK func(
 	}
 	ps := &pendingSeg{ch: make(chan segOpenResult, 1), sawDone: r.segSawDone, onOK: onOK, onFail: onFail}
 	r.pending = ps
-	meta := r.stat.segmentMeta(r.meta, "continuation", reason)
+	meta := r.stat.segmentMeta(r.meta, r.acct, "continuation", reason)
 	go func() {
 		rc, status, _, err := r.up.ChatStreamContext(r.openCtx, r.acct, body, r.clientIP, meta, nil)
 		ps.ch <- segOpenResult{rc: rc, status: status, err: err}
@@ -1088,9 +1086,8 @@ func mergeUsageInto(dst, u map[string]any) map[string]any {
 			dst[k] = v
 		}
 	}
-	if p, ok := dst["prompt_tokens"].(float64); ok {
-		c, _ := dst["completion_tokens"].(float64)
-		dst["total_tokens"] = p + c
+	if total, ok := upstream.UsageTokenSum(dst); ok {
+		dst["total_tokens"] = total
 	}
 	return dst
 }

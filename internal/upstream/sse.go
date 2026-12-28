@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -343,17 +344,23 @@ func ensureUsageTotal(u map[string]any) map[string]any {
 	if _, ok := u["total_tokens"]; ok {
 		return u
 	}
-	pt, pok := num64(u["prompt_tokens"])
-	ct, cok := num64(u["completion_tokens"])
-	if !pok || !cok {
+	total, ok := UsageTokenSum(u)
+	if !ok {
 		return u
 	}
 	out := make(map[string]any, len(u)+1)
 	for k, v := range u {
 		out[k] = v
 	}
-	out["total_tokens"] = pt + ct
+	out["total_tokens"] = total
 	return out
+}
+
+// UsageTokenSum 仅在两侧都是有效计数时合成总量，不能用负数或小数凑出合法整数。
+func UsageTokenSum(u map[string]any) (float64, bool) {
+	p, pok := num64(u["prompt_tokens"])
+	c, cok := num64(u["completion_tokens"])
+	return p + c, pok && cok && p >= 0 && c >= 0 && math.Trunc(p) == p && math.Trunc(c) == c && p+c < math.MaxInt64
 }
 
 // num64 把 JSON number（float64/int64 均可）归一为 float64；非数字返回 ok=false。
@@ -714,7 +721,13 @@ func (v *ToolValidation) StreamOption() StreamOption {
 	return func(o *streamOptions) { o.validateTools = v }
 }
 
+// WithStreamFinish reports the final Chat frame after tool validation and repair.
+func WithStreamFinish(fn func(string)) StreamOption {
+	return func(o *streamOptions) { o.onFinish = fn }
+}
+
 type streamOptions struct {
+	onFinish      func(string)
 	validateTools *ToolValidation
 	markup        *MarkupRepair
 	echoModel     string
@@ -944,6 +957,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		rst = newStreamRestore()
 	}
 	finishSeen := false
+	var returnedFinish string
 	// errorSent 本流已向客户端写出过 error 帧（上游 error 透传 / 流内失败帧）：error 帧本身
 	// 就是终态，流尾不得再补截断终态——客户端按最后一个终态判结果，「截断」会盖掉「失败」。
 	errorSent := false
@@ -1002,6 +1016,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				// （含 continue 层回放的 length 截断终态——它同样经此处透传）。
 				if fr, _ := c["finish_reason"].(string); fr != "" {
 					finishSeen = true
+					returnedFinish = fr
 				}
 			}
 		}
@@ -1359,6 +1374,7 @@ readLoop:
 				return err
 			}
 			finishSeen = true
+			returnedFinish = toolFinish
 		}
 	}
 	// 截断兜底：上游既没给 finish_reason，也没发 data: [DONE] 就 EOF —— 这是上游连接
@@ -1392,7 +1408,10 @@ readLoop:
 		if headOpen {
 			return &HeadVetoError{}
 		}
-		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`)
+		if err := writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`); err != nil {
+			return err
+		}
+		errorSent = true
 	}
 	// 占位符碎片兜底：流结束时仍没凑成完整占位符的尾巴也要吐出去（绝不吞字节）
 	if rst != nil {
@@ -1408,6 +1427,12 @@ readLoop:
 	}
 	if fl != nil {
 		fl.Flush()
+	}
+	if o.onFinish != nil {
+		if errorSent {
+			returnedFinish = "error"
+		}
+		o.onFinish(returnedFinish)
 	}
 	if validFrames == 0 {
 		return errEmptyStream

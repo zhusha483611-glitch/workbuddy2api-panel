@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
@@ -71,7 +72,7 @@ type chatStat struct {
 	attempts  int
 	credit    float64
 	hasCredit bool
-	// promptTokens/completionTokens/totalTokens 供请求指标归档（每次 attempt 覆盖）。
+	// 聊天按真实出站逐段累计；客户端可见用量另存于 obs。
 	promptTokens     int64
 	completionTokens int64
 	totalTokens      int64
@@ -119,21 +120,33 @@ type chatStat struct {
 	obs          reqlog.Fidelity
 	upstreamTime time.Duration
 	probeFinish  string
+	book         func(uid, nick, model string, v upstream.ChatTiming)
 }
 
 // 每次出站独立绑定来源，不能改写仍在读流或排空尾部的上一段回调。
-func (s *chatStat) segmentMeta(meta upstream.ChatMeta, kind, change string) upstream.ChatMeta {
+func (s *chatStat) segmentMeta(meta upstream.ChatMeta, acct *auth.Auth, kind, change string) upstream.ChatMeta {
 	if s == nil || meta.Behavior == nil {
 		return meta
 	}
 	b := *meta.Behavior
+	uid, nick, model := acct.UID, acct.Nickname, meta.Model
+	// 预检也会准备请求体；只在实际出站时交付原因码。
+	var changes []string
+	b.NoteChange = func(code string) { changes = append(changes, code) }
 	b.Observe = func(v upstream.ChatTiming) {
 		source := kind
 		// 明确拒收不算缺失用量；迟到错误不能抹掉已报告的用量。
-		if (v.Status < 200 || v.Status >= 300 || v.FrameError) && v.TotalTokens == nil && v.Finish == "" {
+		failed := v.Status < 200 || v.Status >= 300 || v.FrameError
+		if failed && !v.HasOutput && v.Finish == "" && v.TotalTokens == nil && v.PromptTokens == nil && v.CompletionTokens == nil && v.Credit == nil {
 			source += "_failed"
 		}
 		s.observeCall(source, v.Do, v.Finish, v.TotalTokens)
+		if s.book != nil {
+			s.book(uid, nick, model, v)
+		}
+		for _, code := range changes {
+			s.noteChange(code)
+		}
 		if change != "" {
 			s.noteChange(change)
 		}
@@ -188,7 +201,8 @@ func (s *chatStat) observeCall(kind string, elapsed time.Duration, finish string
 func observedFinish(v string) string {
 	switch v {
 	case "", "stop", "length", "tool_calls", "function_call", "content_filter", "error", "refusal",
-		"completed", "incomplete", "failed", "cancelled", "end_turn", "stop_sequence", "max_tokens", "tool_use", "pause_turn":
+		"completed", "incomplete", "failed", "cancelled", "end_turn", "stop_sequence", "max_tokens", "tool_use", "pause_turn",
+		"abort", "aborted", "network_error":
 		return v
 	}
 	return "other"
@@ -312,7 +326,7 @@ type chatStatsReader struct {
 	hasPromptTokens     bool
 	hasCompletionTokens bool
 	hasTotalTokens      bool
-	// credit 上游末帧 usage.credit（本次真实扣费积分），供成本台账（NoteModelCost）。
+	// 仅观察下游聚合帧，成本台账取各次 HTTP 出站的原始用量。
 	hasCredit    bool
 	credit       float64
 	cacheHit     int
@@ -436,7 +450,7 @@ func (s *chatStatsReader) Quota() (model string, percent int, resetAt time.Time,
 	return s.quotaModel, s.quotaPercent, s.quotaReset, s.hasQuota
 }
 
-// Credit 返回末帧 usage.credit（本次真实扣费积分）与是否缺失。
+// Credit 返回回程末帧的 usage.credit 与是否观测到；该值不代表全部分段账单。
 func (s *chatStatsReader) Credit() (float64, bool) { return s.credit, s.hasCredit }
 
 // TotalTokens 返回末帧 usage.total_tokens 与是否缺失。
@@ -657,63 +671,54 @@ func (s *chatStatsReader) Read(p []byte) (int, error) {
 	return 0, err
 }
 
-// usageDeltaFromResponse 从非流式聚合响应中提取明确存在的 token 字段。
-func usageDeltaFromResponse(resp map[string]any) pool.TokenUsageDelta {
-	delta := pool.TokenUsageDelta{}
-	u, ok := resp["usage"].(map[string]any)
-	if !ok {
-		return delta
-	}
-	read := func(key string) (int64, bool) {
-		v, ok := u[key]
-		if !ok {
-			return 0, false
-		}
-		switch n := v.(type) {
-		case float64:
-			return int64(n), true
-		case float32:
-			return int64(n), true
-		case int:
-			return int64(n), true
-		case int64:
-			return n, true
-		case json.Number:
-			i, err := n.Int64()
-			return i, err == nil
-		default:
-			return 0, false
+// 只取交付的 usage，不用账单合计替代，也不把缺字段当作零。
+func (s *chatStat) visibleUsage(u map[string]any) {
+	if n, ok := u["total_tokens"].(float64); ok {
+		if n == 0 {
+			s.setVisibleTokens(new(int64))
+		} else if total, valid := parseUsageTotalTokens(n); valid {
+			s.setVisibleTokens(new(int64(total)))
 		}
 	}
-	if n, ok := read("prompt_tokens"); ok {
-		delta.HasPromptTokens, delta.PromptTokens = true, n
+}
+
+// 同一份原始段观测供请求事件、账号和用量时序使用；不从聚合后的回包反推账单。
+func (s *chatStat) billSegment(v upstream.ChatTiming) pool.TokenUsageDelta {
+	s.obsMu.Lock()
+	defer s.obsMu.Unlock()
+	var d pool.TokenUsageDelta
+	if v.PromptTokens != nil {
+		d.HasPromptTokens, d.PromptTokens = true, *v.PromptTokens
+		s.promptTokens += d.PromptTokens
 	}
-	if n, ok := read("completion_tokens"); ok {
-		delta.HasCompletionTokens, delta.CompletionTokens = true, n
+	if v.CompletionTokens != nil {
+		d.HasCompletionTokens, d.CompletionTokens = true, *v.CompletionTokens
+		s.completionTokens += d.CompletionTokens
 	}
-	if n, ok := read("total_tokens"); ok {
-		delta.HasTotalTokens, delta.TotalTokens = true, n
+	if v.TotalTokens != nil {
+		d.HasTotalTokens, d.TotalTokens = true, *v.TotalTokens
+		s.totalTokens += d.TotalTokens
 	}
-	if n, ok := read("prompt_cache_hit_tokens"); ok {
-		delta.HasCacheTokens, delta.CacheHitTokens = true, n
-	}
-	missSet := false
-	if n, ok := read("prompt_cache_miss_tokens"); ok {
-		delta.HasCacheTokens, delta.CacheMissTokens = true, n
-		missSet = true
-	}
-	// miss 缺失时按 prompt-hit 推导（issue #92 同步口径）；推导不可信则留 0。
-	if !missSet && delta.HasCacheTokens && delta.CacheHitTokens > 0 {
-		if p, okP := read("prompt_tokens"); okP && p >= delta.CacheHitTokens {
-			delta.CacheMissTokens = p - delta.CacheHitTokens
+	if v.CacheHitTokens != nil {
+		d.HasCacheTokens, d.CacheHitTokens = true, *v.CacheHitTokens
+		if d.HasPromptTokens && d.PromptTokens >= d.CacheHitTokens {
+			d.CacheMissTokens = d.PromptTokens - d.CacheHitTokens
 		}
 	}
-	// 扣费积分（用量视图与成本台账同源）。这里不要求 total_tokens>0——
-	// 历史口径要的是"这一笔花了多少"，拿不到 token 数不该把积分一起丢掉。
-	if c, ok := u["credit"].(float64); ok {
-		delta.HasCredit, delta.Credit = true, c
+	if v.CacheMissTokens != nil {
+		d.HasCacheTokens, d.CacheMissTokens = true, *v.CacheMissTokens
 	}
-	return delta
+	if d.HasCacheTokens {
+		s.hasCache = true
+		s.cacheHit += int(d.CacheHitTokens)
+		s.cacheMiss += int(d.CacheMissTokens)
+	}
+	if v.Credit != nil && validUsageCredit(*v.Credit, true) {
+		d.HasCredit, d.Credit = true, *v.Credit
+		s.hasCredit = true
+		s.credit += d.Credit
+	}
+	return d
 }
 
 // completionTokens 从 Aggregate 返回的响应中提取 usage.completion_tokens；缺失返回 -1。
@@ -976,6 +981,18 @@ func (t *requestTrace) event(status int) reqlog.Event {
 type responseObserver struct {
 	http.ResponseWriter
 	status int
+	failed bool
+}
+
+func (o *responseObserver) finishChat(s *chatStat) {
+	if o.failed {
+		s.status, s.outcome = 499, reqlog.OutcomeInterrupted
+		s.setReturnedFinish("")
+		s.setVisibleTokens(nil)
+	} else if s.outcome != reqlog.OutcomeInterrupted && (o.status >= 400 || o.status == 200 && s.status >= 400) {
+		s.setReturnedFinish("error")
+	}
+	s.done()
 }
 
 func (o *responseObserver) WriteHeader(code int) {
@@ -989,12 +1006,19 @@ func (o *responseObserver) Write(p []byte) (int, error) {
 	if o.status == 0 {
 		o.status = http.StatusOK
 	}
-	return o.ResponseWriter.Write(p)
+	n, err := o.ResponseWriter.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		o.failed = true
+	}
+	return n, err
 }
 
 func (o *responseObserver) Flush() {
-	if f, ok := o.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+	if flushProtocol(o.ResponseWriter) != nil {
+		o.failed = true
 	}
 }
 

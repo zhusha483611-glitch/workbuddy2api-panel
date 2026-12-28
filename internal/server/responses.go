@@ -26,6 +26,7 @@ import (
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/debugcap"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
+	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -40,12 +41,28 @@ func (h *Handler) responsesWebsocketUnsupported(w http.ResponseWriter, r *http.R
 
 // Record after serveChat installs the stat and the adapter finishes writing.
 // An empty finish clears any intermediate Chat terminal on disconnect.
-type protocolDelivery struct{ finish string }
+type protocolDelivery struct {
+	stat   *chatStat
+	finish string
+}
 
-func (d *protocolDelivery) record(r *http.Request) {
-	if tr := requestTraceFrom(r); tr != nil {
-		tr.stat.setReturnedFinish(d.finish)
+func (d *protocolDelivery) record() {
+	s := d.stat
+	if s == nil {
+		return
 	}
+	s.setReturnedFinish(d.finish)
+	switch d.finish {
+	case "", "cancelled":
+		s.setVisibleTokens(nil)
+		s.status, s.outcome = 499, reqlog.OutcomeInterrupted
+	case "error", "failed":
+		s.setVisibleTokens(nil)
+		if s.outcome == reqlog.OutcomeSuccess {
+			s.outcome = reqlog.OutcomeStreamError
+		}
+	}
+	s.done()
 }
 
 func flushProtocol(w http.ResponseWriter) error {
@@ -65,6 +82,14 @@ type protocolJSONWriter struct {
 	http.ResponseWriter
 	delivery *protocolDelivery
 	finish   string
+}
+
+func (w protocolJSONWriter) WriteHeader(status int) {
+	// 同步适配可能把已缓冲的 Chat 200 改成协议错误（如只有推理、没有正文）。
+	if s := w.delivery.stat; s != nil && status >= 400 {
+		s.status, s.outcome = status, reqlog.OutcomeHTTPError
+	}
+	w.ResponseWriter.WriteHeader(status)
 }
 
 func (w protocolJSONWriter) Write(p []byte) (int, error) {
@@ -114,7 +139,7 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(chat, &peek)
 	rw := &responsesWriter{ResponseWriter: w, stream: peek.Stream, meta: meta, state: st, store: h.respStore,
 		allowReasoningOnly: bodyDeclaresUserDeliveryTool(chat)}
-	defer rw.delivery.record(r)
+	defer rw.delivery.record()
 	defer rw.finish()
 	ctx := r.Context()
 	// 有状态请求先登记在途档案：cancel 要在上游第一个 chunk 到达前就生效（此时还没有
@@ -178,6 +203,10 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
 	h.serveChat(rw, r2, augment)
+	if ctx.Err() != nil && rw.delivery.finish == "" && !rw.cancelled() {
+		rw.aborted = true
+		rw.discardRecord()
+	}
 }
 
 func responsesSearchItems(blocks []any) []any {

@@ -1021,6 +1021,26 @@ func (h *Handler) allowedModel(realm, bare string) bool {
 	return ok
 }
 
+// 两域只声明当前目录给出的能力，上限和档位均不按同名模型猜测。
+func (h *Handler) applyChatModel(entry map[string]any, realm string, mi upstream.ModelInfo) {
+	applyModelInfoFields(entry, mi)
+	if mi.ContextWindow > 0 {
+		entry["context_length"] = mi.ContextWindow
+	}
+	if mi.MaxTokens > 0 {
+		entry["max_output_tokens"] = mi.MaxTokens
+	}
+	if len(mi.Efforts) > 0 {
+		efforts, def := upstream.EffortListing(realm, mi.ID, mi.Efforts, mi.DefaultEffort)
+		entry["reasoning_supported_efforts"] = efforts
+		if def != "" {
+			entry["reasoning_default_effort"] = def
+		}
+		h.declareReasoning(entry, realm, mi.ID, efforts)
+	}
+	applyModelsDevShape(entry, mi, mi.Efforts, false)
+}
+
 // modelList 模型列表：CN 模型输出统一加 "cn:" 前缀（gateway 路由协议，与 resolveModel
 // 对称）；global.enabled=true 时追加 global: 前缀的国际版名单。
 // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底。
@@ -1043,45 +1063,12 @@ func (h *Handler) modelList() []map[string]any {
 			"created":  1753600000,
 			"owned_by": "workbuddy",
 		}
-		// context_length / max_output_tokens 四级查找（upstream.model_catalog）：
-		// 上游动态值（maxInputTokens/maxOutputTokens）权威 → 静态种子表 →
-		// model.json 本地缓存 → models.dev 按需拉取（异步不阻塞本次响应，拉到后
-		// 写 model.json 供下次命中）→ 1M 兜底 / max_output_tokens 省略。
-		// 上游零值不再透出假 131072（误导 Codex/ZCode 等按 context_length 提前
-		// 截断、白白丢上下文）。
-		entry["context_length"] = upstream.ContextWindowListingV4(mi.ID, mi.ContextWindow, h.cfg.Upstream.HTTP)
-		if mo, ok := upstream.MaxOutputTokensListingV4(mi.ID, mi.MaxTokens, h.cfg.Upstream.HTTP); ok {
-			entry["max_output_tokens"] = mo
-		}
-		// 上游模型对象全字段透出（name/描述/标签/倍率/能力旗标等，空值省略）。
-		entry = applyModelInfoFields(entry, mi)
-		// effort 能力透出——远端 supportedEfforts 权威，缺失落到 CN 静态兜底表
-		// （客户端可发现档位，不再盲传）。无档位 → 省略字段。
-		// 固定档模型（上游只报 default_effort、没有 supportedEfforts，如
-		// mimo-v2.6-pro）：把该默认档当唯一支持档声明出去，客户端看到「只有这一档」
-		// 而不是空列表——面板侧同一口径（单档下拉）。
-		efforts, def := upstream.EffortListing("cn", mi.ID, mi.Efforts, mi.DefaultEffort)
-		if efforts == nil && mi.SupportsReasoning && mi.DefaultEffort != "" {
-			efforts, def = []string{mi.DefaultEffort}, mi.DefaultEffort
-		}
-		if efforts != nil {
-			entry["reasoning_supported_efforts"] = efforts
-			if def != "" {
-				entry["reasoning_default_effort"] = def
-			}
-			h.declareReasoning(entry, "cn", mi.ID, efforts)
-		}
-		// models.dev 形状的能力声明（modalities/limit/tool_call/reasoning/
-		// reasoning_options）：纯追加，原有字段一个不动；给只认 models.dev 词表的
-		// 下游（magpie 等）一份读得懂的声明。同源派生见 applyModelsDevShape 注释。
-		applyModelsDevShape(entry, mi, efforts, false)
+		h.applyChatModel(entry, "cn", mi)
 		out = append(out, entry)
 	}
 	// global 模型名单：仅 GlobalEnabled=true 时列出（逃生门）。
 	// 名单 = 纯动态探测结果（fetchGlobalModels，失败/无号 → 空）。
 	if h.cfg.GlobalEnabled {
-		// global 域 effort 能力三级查找：探测下发桶（权威）→ 静态兜底表 → 省略。
-		// 先 fetchGlobalModels（内部探测并落 effort 桶），再按 id 取快照。
 		globalIDs, globalAccount := h.fetchGlobalModels()
 		// 探测对象形态的全字段条目（与 fetchGlobalModels 共享同一次探测缓存）：
 		// 命中 id 才透出富字段；窄表/失败 → nil，按裸 ID 条目输出（不编造字段）。
@@ -1090,7 +1077,6 @@ func (h *Handler) modelList() []map[string]any {
 		for _, mi := range h.cfg.Upstream.FetchGlobalModelInfos(globalAccount) {
 			globalInfos[mi.ID] = mi
 		}
-		globalEfforts, globalDefaults := h.cfg.Upstream.GlobalEffortSnapshot()
 		for _, id := range globalIDs {
 			// 白名单过滤（issue #68）：global 列表与 cn 同判据。
 			if !h.allowedModel("global", id) {
@@ -1108,36 +1094,8 @@ func (h *Handler) modelList() []map[string]any {
 				"created":  1753600000,
 				"owned_by": "workbuddy",
 			}
-			// context_length / max_output_tokens 四级查找（与 CN 动态分支同口径）。
-			var remoteCtx, remoteOut int64
-			var info upstream.ModelInfo
-			hasInfo := false
 			if mi, ok := globalInfos[id]; ok {
-				info, hasInfo = mi, true
-				entry = applyModelInfoFields(entry, mi)
-				remoteCtx, remoteOut = mi.ContextWindow, mi.MaxTokens
-			}
-			entry["context_length"] = upstream.ContextWindowListingV4(id, remoteCtx, h.cfg.Upstream.HTTP)
-			if mo, ok := upstream.MaxOutputTokensListingV4(id, remoteOut, h.cfg.Upstream.HTTP); ok {
-				entry["max_output_tokens"] = mo
-			}
-			// 固定档模型与 CN 分支同口径：只报默认档、没有档位表时，把该默认档
-			// 当唯一支持档声明（否则 global 列表上这类模型看起来「没有思考能力」）。
-			efforts, def := upstream.EffortListing("global", id, globalEfforts[id], globalDefaults[id])
-			if efforts == nil && hasInfo && info.SupportsReasoning && info.DefaultEffort != "" {
-				efforts, def = []string{info.DefaultEffort}, info.DefaultEffort
-			}
-			if efforts != nil {
-				entry["reasoning_supported_efforts"] = efforts
-				if def != "" {
-					entry["reasoning_default_effort"] = def
-				}
-				h.declareReasoning(entry, "global", id, efforts)
-			}
-			// models.dev 形状与 CN 分支同口径；hasInfo=false 时连能力字段都没有，
-			// 不追加（按裸 ID 输出，不编造）。
-			if hasInfo {
-				applyModelsDevShape(entry, info, efforts, false)
+				h.applyChatModel(entry, "global", mi)
 			}
 			out = append(out, entry)
 		}
@@ -1659,13 +1617,28 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		activeFallbackTried[to] = true
 		return true
 	}
-	modelRate := ""
-	if h.cfg.Upstream != nil {
-		modelRate = h.cfg.Upstream.ModelRate(realm, bareModel)
-	}
-
-	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
+	// 协议适配器可能缓冲整份响应，必须等真实交付结束再归档和计入指标。
 	st := newChatStat(time.Now(), peek.Model, peek.Stream, h.budget)
+	visibleUsage := st.visibleUsage
+	switch out := w.(type) {
+	case *messagesWriter:
+		out.delivery.stat = st
+		// Messages 不传 total，只能从交付的输入（含缓存）和输出两项还原。
+		visibleUsage = func(u map[string]any) {
+			if total, ok := upstream.UsageTokenSum(u); ok {
+				st.setVisibleTokens(new(int64(total)))
+			}
+		}
+	case *responsesWriter:
+		out.delivery.stat = st
+	default:
+		obs, ok := w.(*responseObserver)
+		if !ok {
+			obs = &responseObserver{ResponseWriter: w}
+			w = obs
+		}
+		defer obs.finishChat(st)
+	}
 	// 等上游首帧期间向客户端补 SSE 注释帧（见 upstream/headkeepalive.go）：大上下文 TTFB
 	// 可达 3~6 秒，而 StreamHint 首帧否决窗口内一个字节都不写，客户端会把它当
 	// 「连接僵死」自行放弃（线上实测四次零内容中断全落在 3.46~4.09s）。
@@ -1686,7 +1659,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		// 扣费）与付费/免费判断在流水里完全看不到，只能翻归档对 rid。
 		st.requestID = tr.id
 	}
-	defer st.done()
 
 	// models.allowed 白名单（issue #68）：别名映射之后、黑名单检查之前——
 	// 别名解析出的真实目标同样受检，不能绕过白名单（与 hidden 同一条不变量）。
@@ -1956,64 +1928,44 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	failKeepBinding := func(uid string) {
 		releaseHeld()
 	}
-	// ttfb 首 token 等待（仅流式有观测；非流式传 0 = 无观测，速率不扣减）。
-	// 显式入参而不是读 st.ttfb：后者在流式分支里是**调用之后**才赋值的，
-	// 靠顺序传递会让将来重排代码时静默把速率算回旧的错口径（吸收上游 8b18ab8）。
-	recordAttempt := func(uid string, delta pool.TokenUsageDelta, credit float64, hasCredit bool, started time.Time, ttfb time.Duration) {
-		// 请求指标（PR #71）：每次尝试累加 retry 次数与 token 口径。
-		st.attempts++
-		if delta.HasPromptTokens {
-			st.promptTokens = delta.PromptTokens
+	// attempts 保留旧的账号尝试口径。只有 HTTP 出站回调能记账，且每段只记一次。
+	promptChanged := false
+	mapped := routeModel != peek.Model || bareFromClient && realm != "cn"
+	st.book = func(uid, nick, model string, v upstream.ChatTiming) {
+		// 选号、刷新或准备后仍可能取消，只有出站观测能更新实际归属。
+		st.uid, st.nick, st.realm = uid, nick, realm
+		st.modelEff = ""
+		if model != bareModel || mapped {
+			st.modelEff = model
 		}
-		if delta.HasCompletionTokens {
-			st.completionTokens = delta.CompletionTokens
+		if model != bareModel {
+			st.noteChange("model_fallback")
 		}
-		if delta.HasTotalTokens {
-			st.totalTokens = delta.TotalTokens
-		} else if delta.HasPromptTokens || delta.HasCompletionTokens {
-			st.totalTokens = st.promptTokens + st.completionTokens
+		if promptChanged {
+			st.noteChange("prompt")
 		}
-		// 归属口径 = **本轮实际出站的模型**（curModel），不是请求的原模型：
-		// 6004 降级 / 本地限流降级会把本轮换成等价模型，而上游按「账号 × 模型」发配额，
-		// 记到原模型上会让原模型虚高（限流页出现 941.9M / 600M 这类超额）、兜底模型虚低。
-		delta.Model = attemptModel(curModel, bareModel, peek.Model)
-		latency := time.Since(started)
-		latencyMs := latency.Milliseconds()
-		if latencyMs < 1 {
-			latencyMs = 1
-		}
-		delta.HasLatencyMs = true
-		delta.LatencyMs = latencyMs
-
-		// HasCompletionTokens 是「本次有没有 token 观测」的独立判断，与速率怎么算
-		// 无关，所以留在调用点；速率本身的边界（TTFB 缺失/超界）收在 tokensPerSecond。
-		if delta.HasCompletionTokens {
-			if tps, ok := tokensPerSecond(delta.CompletionTokens,
-				time.Duration(latencyMs)*time.Millisecond, ttfb); ok {
-				delta.HasTokensPerSecond = true
-				delta.TokensPerSecond = tps
+		delta := st.billSegment(v)
+		delta.Model = attemptModel(model, bareModel, peek.Model)
+		delta.HasLatencyMs, delta.LatencyMs = true, max(1, v.Elapsed.Milliseconds())
+		if peek.Stream && !h.cfg.PseudoStream && v.TTFB > 0 {
+			h.cfg.Pool.NoteLatency(uid, v.TTFB.Milliseconds())
+			if delta.HasCompletionTokens {
+				delta.TokensPerSecond, delta.HasTokensPerSecond = tokensPerSecond(delta.CompletionTokens, time.Duration(delta.LatencyMs)*time.Millisecond, v.TTFB)
 			}
 		}
 		h.cfg.Pool.RecordTokenUsage(uid, delta)
-		// 延迟感知路由（20261127）：把流式首字节耗时喂给账号级 EWMA，供选号降权慢号。
-		// ttfb<=0 时 NoteLatency 内部直接返回 —— 非流式天然没有首帧观测，
-		// 其"TTFB"是全部生成耗时，量纲不同不能混进同一信号。
-		h.cfg.Pool.NoteLatency(uid, ttfb.Milliseconds())
-
-		// 用量时序记录。ok 以「上游是否给了 usage」判定：空 delta 意味着这次尝试
-		// 没拿到任何 token 统计（传输错误 / >=400 / 解析失败），计为失败尝试。
-		// 失败也计入请求数——否则重试放大在「用量」视图里看不见。
+		if delta.HasCacheTokens {
+			cacheMissWarn.noteCacheTokens(delta.Model, delta.PromptTokens, delta.CacheHitTokens, delta.CacheMissTokens,
+				uid, logfmt.Label(uid, nick), bindKey, h.sessionTTL())
+		}
+		if delta.HasCredit {
+			// 仅有积分时也要扣余额和预算；没有有效总数不采样单价。
+			h.cfg.Pool.NoteModelCost(uid, delta.Model, delta.Credit, int(delta.TotalTokens))
+		}
 		if h.cfg.Usage != nil {
-			realm := "cn"
-			if a, ok := h.cfg.Pool.Status(uid); ok && a.Realm != "" {
-				realm = a.Realm
-			}
-			// 倍率维度同样跟着本轮模型走：降级后实际模型倍率不同，沿用请求原模型的倍率
-			// 会让 /panel/api/usage 的按倍率聚合与成本视图对不上真实出站模型。
-			rate := modelRate
-			if h.cfg.Upstream != nil && delta.Model != bareModel {
-				rate = h.cfg.Upstream.ModelRate(realm, delta.Model)
-			}
+			// 用量表看本段上游结果，不把 200 后断流或异常终态记成成功。
+			ok := v.Status >= 200 && v.Status < 300 && !v.FrameError && !abnormalFinishReason(v.Finish) &&
+				(v.Finish != "" || v.Done && v.HasOutput)
 			h.cfg.Usage.Add(time.Now(), realm, uid, delta.Model, usage.Delta{
 				PromptTokens:     delta.PromptTokens,
 				HasPromptTokens:  delta.HasPromptTokens,
@@ -2021,9 +1973,9 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				HasCompletion:    delta.HasCompletionTokens,
 				TotalTokens:      delta.TotalTokens,
 				HasTotal:         delta.HasTotalTokens,
-				Credit:           credit,
-				HasCredit:        hasCredit,
-				ModelRate:        rate,
+				Credit:           delta.Credit,
+				HasCredit:        delta.HasCredit,
+				ModelRate:        h.cfg.Upstream.ModelRate(realm, delta.Model),
 				LatencyMs:        delta.LatencyMs,
 				HasLatency:       delta.HasLatencyMs,
 				TokensPerSecond:  delta.TokensPerSecond,
@@ -2031,7 +1983,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				CacheHitTokens:   delta.CacheHitTokens,
 				CacheMissTokens:  delta.CacheMissTokens,
 				HasCache:         delta.HasCacheTokens,
-			}, delta.HasTotalTokens || delta.HasCompletionTokens || delta.HasPromptTokens)
+			}, ok)
 		}
 	}
 
@@ -2123,20 +2075,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		chatMeta.RootRequestID = session.RequestIDForKey("root:" + sessKey)
 	}
 
-	// 不把尚未出站（如本地配额拒绝）的候选记成实际模型。
-	noteModel := func() {
-		st.modelEff = ""
-		if curModel != bareModel {
-			st.modelEff = curModel
-			st.noteChange("model_fallback")
-		} else if routeModel != peek.Model || bareFromClient && realm != "cn" {
-			st.modelEff = curModel
-		}
-	}
 	// Bind the session to the account that actually answered, including a terminal probe.
 	noteSuccess := func(uid string) {
-		if st.modelEff != "" {
-			w.Header().Set("X-Wb-Model", realm+":"+st.modelEff)
+		if curModel != bareModel || mapped {
+			w.Header().Set("X-Wb-Model", realm+":"+curModel)
+		} else {
+			w.Header().Del("X-Wb-Model")
 		}
 		h.cfg.Pool.NoteSuccess(uid)
 		w.Header().Set("X-Wb-Account", uid)
@@ -2148,20 +2092,10 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	}
 
 	// Both probe answers and ordinary aggregates use the same adapter and usage path.
-	deliver := func(resp, billUsage map[string]any, started time.Time, rejected bool) {
+	deliver := func(resp map[string]any, interrupted bool) {
+		st.attempts++
 		st.toolsDeclared = len(declaredTools)
 		st.toolCalls = toolCallCount(resp)
-		ud := usageDeltaFromResponse(resp)
-		credit, total, hasCredit := usageCreditTotal(resp)
-		if billUsage != nil {
-			ud, credit, total, hasCredit = billedDelta(billUsage)
-		}
-		recordAttempt(st.uid, ud, credit, hasCredit, started, 0)
-		served := attemptModel(curModel, bareModel, peek.Model)
-		if hasCredit {
-			st.credit, st.hasCredit = credit, true
-			h.cfg.Pool.NoteModelCost(st.uid, served, credit, total)
-		}
 		if modelEcho != "" {
 			resp["model"] = modelEcho
 		}
@@ -2176,10 +2110,13 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			writeJSON(w, http.StatusOK, resp)
 		}
 		st.status, st.outcome = http.StatusOK, reqlog.OutcomeSuccess
-		if rejected {
+		if interrupted {
 			st.outcome = reqlog.OutcomeInterrupted
 		}
 		st.finishReason = responseFinishReason(resp)
+		st.setReturnedFinish(st.finishReason)
+		u, _ := resp["usage"].(map[string]any)
+		visibleUsage(u)
 		if abnormalFinishReason(st.finishReason) {
 			if r.Context().Err() != nil {
 				st.outcome = reqlog.OutcomeInterrupted
@@ -2188,31 +2125,23 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			}
 		}
 		st.toks = completionTokens(resp)
-		if ud.HasCacheTokens {
-			st.cacheHit, st.cacheMiss, st.hasCache = int(ud.CacheHitTokens), int(ud.CacheMissTokens), true
-		}
-		if st.hasCache {
-			cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss),
-				st.uid, logfmt.Label(st.uid, st.nick), bindKey, h.sessionTTL())
-		}
 	}
 
 	// Freeze session identity first, then apply the same authorized instructions once.
 	if behavior.Policy.Allows(livecfg.Prompt) && h.cfg.PromptText != "" {
+		before := body
 		switch h.cfg.PromptMode {
 		case "custom":
 			body = prompt.Rewrite(body, h.cfg.PromptText)
 		case "append":
 			body = prompt.Append(body, h.cfg.PromptText)
 		}
+		promptChanged = !bytes.Equal(before, body)
 	}
 	if augment != nil {
 		chatMeta.MaxPreparedBytes = h.hostedByteLimit()
 		ctx := context.WithValue(r.Context(), hostedMetaKey{}, hostedMeta{chat: chatMeta, stickyUID: stickyUID, stat: st})
 		result, err := augment(ctx, body, realm)
-		if st.fidelity().ProbeCalls > 0 {
-			noteModel()
-		}
 		if r.Context().Err() != nil {
 			st.status, st.outcome = 499, reqlog.OutcomeInterrupted
 			return
@@ -2225,15 +2154,13 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		}
 		if answer := result.answer; answer != nil {
 			st.useProbeAnswer()
-			st.uid, st.nick, st.realm = answer.uid, answer.nick, realm
 			noteSuccess(answer.uid)
-			deliver(answer.resp, nil, answer.started, false)
+			deliver(answer.resp, false)
 			return
 		}
 		body = result.body
 	}
 
-	chatMeta = st.segmentMeta(chatMeta, "main", "")
 	accountTries := 0
 	accountBudgetSpent := false
 	tryPoolQuotaFallback := func(to string) bool {
@@ -2255,7 +2182,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 	mayReplay := func() bool { return augment == nil && r.Context().Err() == nil }
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		if r.Context().Err() != nil {
-			st.outcome = reqlog.OutcomeInterrupted
+			st.status, st.outcome = 499, reqlog.OutcomeInterrupted
 			return
 		}
 		// 6004 处理顺序锚在原请求模型，不跟着降级后的 curModel 变：链上的目标模型
@@ -2463,10 +2390,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			noPickFailed = true
 			break
 		}
-		st.uid = acct.UID
-		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
-		st.nick = acct.Nickname
-		st.realm = acct.Realm()
 		triedFor(curModel)[acct.UID] = true
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
@@ -2525,11 +2448,14 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		}
 
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
-		attemptStarted := time.Now()
 		var hopTiming upstream.ChatTiming
 		// 按模型的首字节策略（upstream.model_header_timeout_seconds）需要当前模型名。
 		chatMeta.Model = curModel
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+		send := func() (io.ReadCloser, int, []byte, error) {
+			meta := st.segmentMeta(chatMeta, acct, "main", "")
+			return h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, meta, &hopTiming)
+		}
+		rc, status, respBody, terr := send()
 		if errors.Is(terr, upstream.ErrLossyConversion) || errors.Is(terr, upstream.ErrChatTooLarge) {
 			// Local validation made no transport attempt. Keep the session and account healthy.
 			failKeepBinding(acct.UID)
@@ -2538,7 +2464,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			st.status, st.outcome = status, reqlog.OutcomeHTTPError
 			return
 		}
-		noteModel()
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
 		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
 		// （400ms、800ms 退避）；其它 4xx 一次都不重试。
@@ -2551,7 +2476,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		resendAborted := false
 		for resend := 0; mayReplay() && resend < advisoryResendMax && isAdvisoryResponse(status, respBody); resend++ {
 			// 每次被拦都是一次真实上游尝试：st.attempts / 用量视图里的重试放大要可见。
-			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			st.attempts++
 			delay := advisoryResendBase * time.Duration(resend+1)
 			log.Printf("WARN: [server] chat acct=%s model=%s: upstream advisory block (11-128), resend %d/%d in %s",
 				logfmt.Label(acct.UID, acct.Nickname), bareModel, resend+1, advisoryResendMax, delay)
@@ -2559,8 +2484,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				resendAborted = true // 客户端已断连：别再拿这份 11-128 去罚号
 				break
 			}
-			attemptStarted = time.Now()
-			rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+			rc, status, respBody, terr = send()
 		}
 		st.prep, st.do = hopTiming.Prep, hopTiming.Do
 		st.effort = hopTiming.Effort
@@ -2579,7 +2503,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		}
 		if uerr == nil && terr != nil {
 			// 传输错误归因到出口，不代表上游未接受请求。
-			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			st.attempts++
 			st.status = http.StatusServiceUnavailable
 			lastErr = terr
 			if proxypool.IsError(terr) {
@@ -2618,7 +2542,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			continue
 		}
 		if status >= 400 {
-			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			st.attempts++
 			st.status = status
 			var kind upstream.ErrKind
 			if uerr != nil {
@@ -2995,7 +2919,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			}), validation.StreamOption(), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
 				// 客户端已断开时上游只是被动跟随，别把断流记成上游故障（日志归因）。
 				upstream.WithClientGoneFn(func() bool { return r.Context().Err() != nil }),
-				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
+				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive), upstream.WithStreamFinish(func(finish string) {
+					st.finishReason = observedFinish(finish)
+					st.setReturnedFinish(finish)
+					visibleUsage(cont.usage)
+				}))
+			st.attempts++
 			// 首帧否决（见 upstream.HeadVetoError）：网关一个字节都没写出，这次尝试对
 			// 客户端完全无痕——按错误类型处置账号后换号，而不是把「HTTP 200 + error 帧」
 			// 透给客户端（SSE 发过字节就改不了状态码，此前只能这么兜底）。
@@ -3004,8 +2933,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				// 客户端一个字节没收到，但续写层在首帧之前可能已经跑完过一段（零输出的首段
 				// 触发了救援重发、救援段才吐出 error 帧）：那一段已经计费，照实记账。
 				usage := cont.billedUsage()
-				bd, bc, _, bhc := billedDelta(usage)
-				recordAttempt(acct.UID, bd, bc, bhc, attemptStarted, 0)
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
 				// 上游 body 是活的（200 长流），随轮转立即关闭，不留给函数末尾的 defer 堆 fd。
@@ -3153,20 +3080,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			default:
 				st.outcome = reqlog.OutcomeSuccess
 			}
-			credit, hasCredit := stats.Credit()
-			total, hasTotal := stats.TotalTokens()
-			// 计费字段合法性闸门（流式与聚合共用口径，见 validUsageCost）：只在
-			// credit 显式存在且有限非负、total 为正整数时计入成本账本/用量账；
-			// 缺字段/NaN/负值不再被当成「免费」或脏数据污染台账（上游 PR #104）。
-			hasCredit = validUsageCost(credit, hasCredit, total, hasTotal)
-			bill := stats.Usage()
-			// 记账取续写层的各段纯求和（见 continueReader.billed）：续写、盲重试、各类救援每段
-			// 都是一次计费的上游调用，客户端可见的合计 usage 只留末段 prompt；客户端中途断开时
-			// 那条合计帧根本没发出来，已结束各段的用量也不能丢。
-			if u := cont.billedUsage(); u != nil {
-				bill, credit, total, hasCredit = billedDelta(u)
-			}
-			recordAttempt(acct.UID, bill, credit, hasCredit, attemptStarted, stats.TTFB())
 			// 上游把「该模型 24h 窗口已用百分比」放在末帧 usage.quota 里（#305）：
 			// 达到配置阈值就让 pool 提前停车，不必先撞一次 6004。
 			if _, pct, resetAt, ok := stats.Quota(); ok {
@@ -3176,6 +3089,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 				st.think = n
 			}
 			if n := repair.Converted(); n > 0 {
+				st.noteChange("markup")
 				// 修复命中：上游本来会把工具调用吐成正文标记，这里已还原成 tool_calls。
 				// 一行日志便于运维确认「这次不再空转」并统计发生率。
 				log.Printf("INFO: [server] stream acct=%s model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
@@ -3235,33 +3149,12 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			if toks, hasUsage := stats.Tokens(); hasUsage {
 				st.toks = toks
 			}
-			st.cacheHit, st.cacheMiss, st.hasCache = stats.Cache()
-			if bill.HasCacheTokens {
-				// 与 st.promptTokens（recordAttempt 按记账口径填的各段 prompt 之和）同口径，
-				// 否则缓存告警会拿「各段 prompt 之和」去比「末段 miss」。
-				st.cacheHit, st.cacheMiss, st.hasCache = int(bill.CacheHitTokens), int(bill.CacheMissTokens), true
-			}
-			// WARN 信号（issue #92 同步）：曾命中过的模型本次大前缀整段未命中 →
-			// 记一条可行动告警（上游前缀缓存重算，费用数倍放大）。
-			// 本次成功尝试实际服务的模型（降级后 != bareModel）：缓存告警与实测单价都必须
-			// 记在它名下，否则兜底模型的单价记到原模型上，选号会按错的单价挑号。
-			served := attemptModel(curModel, bareModel, peek.Model)
-			if st.hasCache {
-				cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss),
-					acct.UID, logfmt.Label(acct.UID, acct.Nickname), bindKey, h.sessionTTL())
-			}
-			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
-			// 供下次选号把免费/便宜的号排在前面。
-			if hasCredit {
-				st.credit, st.hasCredit = credit, true
-				h.cfg.Pool.NoteModelCost(acct.UID, served, credit, total)
-			}
 			rc.Close()
 			return
 		}
 		// 伪流式与同步共用聚合错误出口；客户端尚未收到正文不代表可以重放。
 		aggregate := func(r io.Reader) (map[string]any, error) { return validation.Aggregate(r, repair) }
-		var resp, billUsage map[string]any
+		var resp map[string]any
 		var aerr error
 		var generated bool
 		if peek.Stream {
@@ -3274,8 +3167,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			resp, aerr = aggregate(stats)
 			stopKeepalive()
 			cont.Close()
-			billUsage = cont.billedUsage()
-			generated = billUsage != nil || segmentGenerated(cont)
+			generated = cont.billedUsage() != nil || segmentGenerated(cont)
 			// 聚合期间 stats 看到的 usage.quota / thinking 与流式路径同口径。
 			if _, pct, resetAt, ok := stats.Quota(); ok {
 				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
@@ -3289,8 +3181,7 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			rc.Close()
 		}
 		if aerr != nil {
-			bd, bc, _, bhc := billedDelta(billUsage)
-			recordAttempt(acct.UID, bd, bc, bhc, attemptStarted, 0)
+			st.attempts++
 			// 调用方先走了（前置 CDN 回源超时、AsyncOpenAI 类客户端 timeout、用户点停止）：
 			// 上游当时还在正常输出，网关也没出错。此前一律记 502 upstream_parse，把别人掐断
 			// 报成上游故障——线上一天 11 次，全部恰好 total=15.0s、tok=-、do=1~3s（上游头已回、
@@ -3371,8 +3262,6 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		}
 		// 空截断救援（见 starved.go）：额度被思考吃光、正文零字节。非流式这一侧
 		// 没有 continueReader，救援在这里做——同预算关思考重发一次、重新聚合。
-		// billUsage 救援重发成功时两次调用 usage 的纯求和（记账口径，与流式 continueReader.billed
-		// 同理）：被丢弃的首个聚合体也是一次计费的上游调用。nil = 只有一次调用，按 resp 记。
 		canEnhance := func() bool {
 			if peek.Stream || !mayReplay() || validation.Rejected || validation.Interrupted {
 				return false
@@ -3382,16 +3271,10 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 		}
 		if behavior.Policy.Allows(livecfg.Starved) && canEnhance() && aggregateStarved(resp) && bodyHasOutputLimit(body) {
 			if rb, ok := starvedRetryBodyWithFloor(body, budgetFloor); ok {
-				meta := st.segmentMeta(chatMeta, "continuation", "starved")
+				meta := st.segmentMeta(chatMeta, acct, "continuation", "starved")
 				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, meta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 					if resp2, e3 := aggregate(rc2); e3 == nil {
 						rc2.Close()
-						// 客户端只收到救援这次的内容，看到的 usage 也只是这次的；记账两次相加。
-						u1, _ := resp["usage"].(map[string]any)
-						u2, _ := resp2["usage"].(map[string]any)
-						if u1 != nil || u2 != nil {
-							billUsage = sumUsage(sumUsage(nil, u1), u2)
-						}
 						resp = resp2
 						log.Printf("INFO: [starved] non-stream acct=%s model=%s: 预算被思考吃光（正文 0B）→ 同额度关思考重发成功",
 							logfmt.Label(acct.UID, acct.Nickname), bareModel)
@@ -3415,15 +3298,10 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			declared, toolTurn := bodyToolShape(body)
 			if declared || toolTurn {
 				if rb, ok := browserCompleteRetryBody(body, resp, budgetFloor); ok {
-					meta := st.segmentMeta(chatMeta, "continuation", "browser")
+					meta := st.segmentMeta(chatMeta, acct, "continuation", "browser")
 					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, meta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 						if resp2, e3 := aggregate(rc2); e3 == nil {
 							rc2.Close()
-							u1, _ := resp["usage"].(map[string]any)
-							u2, _ := resp2["usage"].(map[string]any)
-							if u1 != nil || u2 != nil {
-								billUsage = sumUsage(sumUsage(nil, u1), u2)
-							}
 							resp = resp2
 							log.Printf("INFO: [browser-complete] non-stream acct=%s model=%s: 检测到独立浏览器完成控制标记 → 续写一次真正任务",
 								logfmt.Label(acct.UID, acct.Nickname), bareModel)
@@ -3441,13 +3319,18 @@ func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request, augment host
 			}
 		}
 		if n := repair.Converted(); n > 0 {
+			st.noteChange("markup")
 			log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
 				bareModel, n, len(declaredTools))
 		} else if m := repair.Seen(); m > 0 {
 			log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 				bareModel, m, len(declaredTools))
 		}
-		deliver(resp, billUsage, attemptStarted, validation.Rejected)
+		deliver(resp, validation.Rejected || validation.Interrupted)
+		return
+	}
+	if r.Context().Err() != nil {
+		st.status, st.outcome = 499, reqlog.OutcomeInterrupted
 		return
 	}
 	// 末端错误透传（error-passthrough）：上游返回的错误原样透传，不再规范化成固定文案。
@@ -3897,18 +3780,7 @@ func promptTooLongMessage(body string) string {
 	return body
 }
 
-// billedDelta 把一份记账口径的 usage（多次上游调用的纯求和；nil = 没有观测）转成记账入参，
-// 与非流式聚合体同一套解析与合法性闸门。
-func billedDelta(u map[string]any) (delta pool.TokenUsageDelta, credit float64, total int, hasCredit bool) {
-	if u == nil {
-		return
-	}
-	resp := map[string]any{"usage": u}
-	credit, total, hasCredit = usageCreditTotal(resp)
-	return usageDeltaFromResponse(resp), credit, total, hasCredit
-}
-
-// usageCreditTotal 从聚合响应取 usage.credit 与 total_tokens（成本台账非流式入口）。
+// usageCreditTotal 校验聚合体是否足以折算单价；实际计费使用出站回调。
 // 任一字段缺失/非法 → ok=false（不记录）。移植上游 PR #104。
 func usageCreditTotal(resp map[string]any) (credit float64, total int, ok bool) {
 	usage, _ := resp["usage"].(map[string]any)
@@ -3952,7 +3824,7 @@ func parseUsageTotalTokens(total float64) (int, bool) {
 	return parsed, true
 }
 
-// validUsageCost 计费闸门（流式与聚合共用）：credit 合法且 total 为有效正整数。
+// validUsageCost 判断是否可折算单价；不影响单独报告的积分入账。
 func validUsageCost(credit float64, hasCredit bool, total int, hasTotal bool) bool {
 	return validUsageCredit(credit, hasCredit) && hasTotal && total > 0
 }

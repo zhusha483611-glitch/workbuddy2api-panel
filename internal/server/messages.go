@@ -107,7 +107,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 			return result, err
 		}
 	}
-	defer rw.delivery.record(r)
+	defer rw.delivery.record()
 	h.serveChat(rw, r2, augment)
 	if r.Context().Err() != nil && !rw.hdrSent {
 		w.WriteHeader(499)

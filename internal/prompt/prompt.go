@@ -96,6 +96,12 @@ func Rewrite(body []byte, systemPrompt string) []byte {
 		}
 		kept = append(kept, m)
 	}
+	// 已是目标形态时不因 JSON 重排而误记 prompt 改写。
+	if len(kept)+1 == len(msgs) {
+		if m, ok := msgs[0].(map[string]any); ok && len(m) == 2 && m["role"] == "system" && m["content"] == systemPrompt {
+			return body
+		}
+	}
 	// 头部插入单条 system 消息（prepend 避免整体重排语义）。
 	rewritten := append(
 		[]any{map[string]any{"role": "system", "content": systemPrompt}},

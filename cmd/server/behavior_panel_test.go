@@ -14,6 +14,7 @@ import (
 
 func TestF1BehaviorSavePreservesFile(t *testing.T) {
 	t.Setenv("WB2A_BEHAVIOR_MODE", "native")
+	t.Setenv("WB2A_AUTH_DIR", t.TempDir())
 	path := filepath.Join(t.TempDir(), "config.json")
 	const seed = `{"behavior":{"mode":"enhanced","allow":["length"],"owner":9007199254740993},"features":{"toolonly_enabled":false}}`
 	if err := os.WriteFile(path, []byte(seed), 0600); err != nil {

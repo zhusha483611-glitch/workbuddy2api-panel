@@ -16,10 +16,12 @@ import (
 )
 
 func TestF5UpgradeRollback(t *testing.T) {
+	t.Setenv("WB2A_NO_AUTH_MIGRATION", "1")
 	for _, key := range []string{"WB2A_BEHAVIOR_MODE", "WB2A_PROMPT_MODE", "WB2A_PROMPT_FILE"} {
 		t.Setenv(key, "")
 	}
 	dir := t.TempDir()
+	t.Setenv("WB2A_AUTH_DIR", filepath.Join(dir, "auths"))
 	path := filepath.Join(dir, "config.json")
 	write := func(name, body string) {
 		t.Helper()
@@ -106,10 +108,12 @@ func TestF5UpgradeRollback(t *testing.T) {
 }
 
 func TestF5MandatoryPrompt(t *testing.T) {
+	t.Setenv("WB2A_NO_AUTH_MIGRATION", "1")
 	t.Setenv("WB2A_BEHAVIOR_MODE", "")
 	t.Setenv("WB2A_PROMPT_MODE", "")
 	t.Setenv("WB2A_PROMPT_FILE", "")
 	dir := t.TempDir()
+	t.Setenv("WB2A_AUTH_DIR", filepath.Join(dir, "auths"))
 	path, rules := filepath.Join(dir, "config.json"), filepath.Join(dir, "rules.md")
 	if err := os.WriteFile(rules, []byte("required-rule"), 0600); err != nil {
 		t.Fatal(err)

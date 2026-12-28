@@ -1242,6 +1242,9 @@ func FillMissingConfigKeys(path string) ([]string, error) {
 	if err := dec.Decode(&cur); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	if cur == nil {
+		return nil, fmt.Errorf("parse config: expected JSON object")
+	}
 	def, err := defaultConfigMap()
 	if err != nil {
 		return nil, err
@@ -1304,11 +1307,14 @@ func mergeMissingKeys(dst, def map[string]any, prefix string) []string {
 // ParseConfigInto 在叠加默认值前单独记录原文件是否含行为授权；面板保存同样校验。
 func ParseConfigInto(raw []byte, c *Config) (*Config, error) {
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
-	var present struct {
+	var present *struct {
 		Behavior json.RawMessage `json:"behavior"`
 	}
 	if err := json.Unmarshal(raw, &present); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if present == nil {
+		return nil, fmt.Errorf("parse config: expected JSON object")
 	}
 	c.legacyBehavior = present.Behavior == nil
 	if string(present.Behavior) == "null" {
@@ -2324,6 +2330,9 @@ func (c *Config) normalizePrompt() error {
 		text, err := prompt.Load(c.Prompt.Mode, c.Prompt.File)
 		if err != nil {
 			return err
+		}
+		if strings.TrimSpace(text) == "" {
+			return fmt.Errorf("prompt.file: custom / append 的提示词文件不能为空")
 		}
 		c.PromptText = text
 	}

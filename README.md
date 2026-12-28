@@ -119,13 +119,13 @@ IPWO 住宅代理：为全球 API 连接提供灵活的网络支持。
 **升级与回退**
 
 1. 在升级前独立备份旧二进制、原配置、提示词文件、部署环境设置及状态目录（尤其是 `state_file` 同目录的 `usage.json`）。限制备份的访问权限；自动生成的 `.bak` 会轮换，不是版本备份。
-2. 在配置副本上检查 `prompt.mode`。缺少 `behavior` 时默认 native，旧的 `true` 开关、档位和裁剪设置会保留但不授权。启动校验通过后才补缺键。旧 `custom` / `append` 可能是强制规则，未授权会阻止启动或保存。若必须保留，在原文件加入 `"behavior": {"mode":"enhanced","allow":["prompt"]}`，保留原 `prompt` 段并检查文件可读；只有确认不需要规则时才改为 `passthrough`。不要用示例覆盖整份配置。
+2. 在配置副本上检查 `prompt.mode`。缺少 `behavior` 时默认 native，旧的 `true` 开关、档位和裁剪设置会保留但不授权。启动校验通过后才补缺键。旧 `custom` / `append` 可能是强制规则，未授权会阻止启动或保存。若必须保留，在原文件加入 `"behavior": {"mode":"enhanced","allow":["prompt"]}`，保留原 `prompt` 段。若指定了文件，文件必须可读且内容不能全为空白，否则启动和保存都会失败；只有确认不需要规则时才改为 `passthrough`。不要用示例覆盖整份配置。
 3. 同时核对 `WB2A_BEHAVIOR_MODE`、`WB2A_PROMPT_MODE`、`WB2A_PROMPT_FILE`。文件本身和环境覆盖后的组合都必须通过校验；环境变量不能替代文件中的授权清单。环境托管字段在部署处修改。
 4. **自检**：源码目录可离线运行下列测试（需已缓存 Go 依赖，使用临时文件和假上游）。升级后核对运行中策略；在「运行日志 → 请求事件」点开已有记录，核对请求模型、实际模型、原始与返回终态、模型 HTTP 出站次数和已知账单。普通成功通常 1 次，前置拒绝 0 次；`attempts` 不是出站次数。可见 token 和各段账单合计可能不同，缺报不等于零，无需打开请求上下文归档。
 
    ```sh
    unset WB2A_LIVE WB_PROBE_AUTHDIR
-   GOPROXY=off WB2A_NO_AUTH_MIGRATION=1 go test -count=1 ./cmd/server ./internal/server -run '^Test(F5|F4|G5Delivery|BehaviorMigration)'
+   GOPROXY=off WB2A_NO_AUTH_MIGRATION=1 go test -count=1 ./cmd/server ./internal/server -run '^Test(F5|F4|G5Delivery|G6StartupRules|BehaviorMigration)'
    ```
 
 5. **回滚**：停流并保存升级后的状态和用量副本，再配套恢复旧二进制、原配置、环境及提示词文件。旧版写回新版 v5 用量文件会丢失未配对积分字段，先隔离新版账本，使用兼容副本并另行对账。重启后核对规则、路由和用量，勿重置账号池。若只是 JSON 截断，加载可回退到有效 `.bak`；双份损坏或规则冲突时需人工恢复，不能依赖自动回退绕过校验。

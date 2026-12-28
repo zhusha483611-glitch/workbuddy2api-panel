@@ -92,6 +92,12 @@ func stateSibling(stateFile, name string) string {
 	return filepath.Join(dir, name)
 }
 
+// 缺少提示词文件也是 ErrNotExist，但不能因此忽略整份配置，退回首次启动默认值。
+func configFileMissing(path string, err error) bool {
+	var pe *fs.PathError
+	return errors.As(err, &pe) && pe.Path == path && errors.Is(pe.Err, fs.ErrNotExist)
+}
+
 func main() {
 	prepareDesktopUI()
 	if handled, err := updater.HandleSelfUpdate(os.Args); handled {
@@ -110,17 +116,15 @@ func main() {
 
 	cfg, err := Load(*cfgPath)
 	if err != nil {
-		// errors.Is 才能看穿 Load 里 fmt.Errorf("%w") 的包装；os.IsNotExist 不行。
-		if errors.Is(err, fs.ErrNotExist) {
+		if configFileMissing(*cfgPath, err) {
 			// 首次运行：目录下没有配置 → 自动落一份推荐配置（含随机 api_key）再加载。
 			// 双击 exe / 裸跑 docker 即开，无需先手工复制样例。
 			if key, werr := WriteDefault(*cfgPath); werr == nil {
 				log.Printf("config %s 不存在，已生成推荐配置（api_key=%s，记录在该文件里，可自行修改）", *cfgPath, key)
 				cfg, err = Load(*cfgPath)
-			}
-			if err != nil {
+			} else {
 				// 生成失败（目录只读等）：退回纯默认 + env（旧行为兜底），不阻塞启动。
-				log.Printf("config %s not found (auto-generate failed), using defaults+env: %v", *cfgPath, err)
+				log.Printf("config %s not found (auto-generate failed), using defaults+env: %v", *cfgPath, werr)
 				loadedFrom = ""
 				cfg, err = Load("")
 			}
